@@ -32,19 +32,19 @@ firmware, even from a device that no longer shows up on USB.
 
 | Enhancement | What it does | Why it matters | What you do |
 |---|---|---|---|
-| **Health counters** (patches 0001, 0007) | The Airspy counts every block of samples it makes, and what happened to it: sent, lost, or sent while being overwritten. It also counts ADC and DMA errors. A healthy Airspy reads 0 on every error counter. | Lost or corrupted samples inside the receiver used to be invisible. | Run `airspy_stats` next to your decoder. |
+| **Health counters** (patches 0001, 0007) | The Airspy counts every block of samples it makes, and what happened to it: sent, lost, or sent while being overwritten. It also counts ADC and DMA errors. In steady state, a healthy Airspy reads 0 on every error counter (see [Known behaviour](#known-behaviour)). | Lost or corrupted samples inside the receiver used to be invisible. | Run `airspy_stats` next to your decoder. |
 | **Overload gauge, "hot"** (0002) | Counts blocks where the signal came within 3 dB of the tuner's limit. | Too much gain makes the tuner compress strong signals, which hurts reception. The ADC's own clip flags never catch it, because the tuner saturates first. | Watch the `hot` percentage when choosing gain. |
 | **ADC current matched to the sample rate** (0003) | At 24 MSPS the ADC now gets the bias current NXP specifies for that speed. Nothing changes at 20 MSPS or below. | Halves the ADC's step-size error at 24 MSPS. | Nothing; it's automatic. `airspy_stats -c` can override it. |
 | **Watchdog** (0004) | If the firmware ever hangs or crashes, the Airspy resets itself within about 5 s, reconnects, and records why. | A crash used to leave the receiver dead until someone unplugged it. | Nothing. Make sure your decoder restarts after a USB reconnect. `airspy_stats` shows the reset history. |
 | **Bigger buffer with catch-up** (0005, 0006) | The Airspy keeps four times as much data waiting for USB, and after a hiccup it sends what piled up in order instead of jumping ahead. | In tests, pauses on the computer of up to 1.5 ms (16-bit) or 2.5 ms (packed), which cost stock firmware hundreds of corrupted blocks, now cost nothing. Longer ones are counted exactly. | Nothing. `airspy_stall` measures it. |
 
-Tested on two Airspy R2s: a spare on a macOS host, through every test in
-this README, and one in service on a Linux ADS-B station (airspy_adsb,
-packed, 20 MSPS) alongside an identical station left on stock firmware.
-In service, the patched receiver sent 348 million blocks without losing
-one, and decoded as well as before (see [What was and wasn't
-verified](#what-was-and-wasnt-verified)). The tools run on Linux
-(including Raspberry Pi) and macOS.
+Tested on three Airspy R2s: a spare on a macOS host, through every test
+in this README, and two in service on Linux ADS-B stations (airspy_adsb,
+packed). The first ran alongside an identical station left on stock
+firmware: it sent 348 million blocks without losing one, and decoded as
+well as before. Both now run all seven patches, one of them at 24 MSPS
+(see [What was and wasn't verified](#what-was-and-wasnt-verified)). The
+tools run on Linux (including Raspberry Pi) and macOS.
 
 ## Quick start
 
@@ -123,12 +123,35 @@ Then one line per interval, for example over one minute in packed mode:
 | `fifo` | The ADC's input buffer overflowed: samples dropped before they reached the Airspy's own buffer | 0 | Any |
 | `dma`, `dscr-err` | Hardware errors moving samples; `dscr-err` means a sample was converted before the ADC was fully awake | 0 | Any |
 | `m4-behind`, `m4-slow` | The main core fell behind (shown only when it happens) | absent | Any |
-| `restarted` | The stream was stopped and started in that interval | | Its counts cover only part of the interval |
+| `restarted` | The stream was stopped and started in that interval | | Its counts cover only part of the interval, and can include skipped blocks or a `clip` from the stop and start (see [Known behaviour](#known-behaviour)) |
 
 The counters are counts of **blocks**: 8192 samples unpacked, 4096 packed.
 Every ADC start converts a few samples before the ADC has fully woken up;
 patch 0007 leaves the first block after each start out of the range,
 descriptor and `hot` counters, so they read 0 on a healthy device.
+
+### Known behaviour
+
+A few counts turn up around a stream starting or stopping on a healthy
+device. Only counts in steady-state intervals point to a problem.
+
+- **Skipped blocks around a decoder stop or restart.** A decoder stops
+  reading a moment before it tells the Airspy to stop streaming. The blocks
+  made in between go uncollected, and the firmware counts them as skipped:
+  about 490 (a tenth of a second) when airspy_adsb was stopped. `airspy_rx
+  -n` checks for its sample count once a second, so it can leave up to a
+  second's worth.
+- **The first stream after power-up.** Twice, on two stations, it began
+  with 7 skipped, 1 late and 1 overrun block (about 1.6 ms of samples),
+  each time about 35 seconds after the Airspy powered up. Another first
+  start was clean, so it doesn't happen every time; the cause isn't known.
+- **`clip hi 1 lo 1` at a decoder start.** Once in 8 starts on one station
+  and once in 4 on another, one block reached both ADC limits as
+  airspy_adsb started. The descriptor counter stayed at 0, so these are real
+  samples rather than the ADC waking up, most likely a transient while the
+  decoder sets up the tuner. `hot` didn't move with them, which isn't
+  explained. 0007 leaves them counted, since skipping more blocks after a
+  start would hide genuine clipping.
 
 ### Everyday recipes
 
@@ -963,6 +986,15 @@ four stay at 0.
   and over-range, under-range, descriptor and `hot` at 0, where they read
   1 per start before. The 20 MSPS packed stall test matched 0006 (one
   long host pause cost 10 blocks at 2.0 ms; 2.5 ms was clean).
+- **In service**, 0001-0007 on both stations overnight: 0 skipped, late
+  or overrun in every steady-state interval, FIFO and DMA at 0. The counts
+  around decoder starts and stops are listed under [Known
+  behaviour](#known-behaviour).
+- **24 MSPS in service:** one station ran airspy_adsb at 24 MSPS packed
+  for 10 hours, with CRS 1 applied as designed: 0 blocks lost, no hardware
+  errors. Over the same hours, the other station, at 20 MSPS, verified
+  9% to 25% fewer radar replies (DF5, DF16, DF20, DF21) and slightly more
+  ADS-B positions. That is a decoder result, not a firmware one.
 
 ### Measuring headroom directly: adc_headroom.py
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## Documentation (2026-12-12)
+
+- README and release notes: a Known behaviour section for the counts a
+  decoder start or stop leaves (skipped blocks, the first stream after
+  power-up, an occasional `clip` at a start), and "healthy reads 0" now
+  says "in steady state".
+- In-service results for all seven patches on two stations, including 10
+  hours at 24 MSPS.
+
 ## v1.0.0 (2026-12-11)
 
 First release. Seven patches on airspyone_firmware `cf1a374`.

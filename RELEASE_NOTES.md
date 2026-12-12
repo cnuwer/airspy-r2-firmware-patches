@@ -11,7 +11,8 @@ dump1090 and anything else built on libairspy work as before.
 - **Health counters** (0001, 0007): the Airspy counts every block of samples
   it makes and what happened to it (sent, lost, or sent while being
   overwritten), plus ADC and DMA errors. Read them with `airspy_stats`,
-  alongside your decoder. A healthy device reads 0 on every error counter.
+  alongside your decoder. In steady state, a healthy device reads 0 on every
+  error counter.
 - **Overload gauge, `hot`** (0002): counts blocks where the signal came
   within 3 dB of full scale, the sign of a tuner overloaded by too much
   gain.
@@ -85,8 +86,14 @@ toolchain Airspy documents, as this release's binary did.
   firmware but wasn't tried.
 - **Use the `airspy_stats` from this release.** Older copies refuse the
   larger counter layout.
-- **Tested at:** patches 0001-0006 on two units, one in service; 0007,
-  which only changes how start-up flags are counted, on the spare unit.
+- **Counts around a start or stop are normal:** a few hundred skipped
+  blocks when a decoder stops or restarts, occasionally a few at the first
+  stream after power-up, and now and then `clip hi 1 lo 1` as a decoder
+  starts. The README's Known behaviour section explains each. Only counts
+  in steady-state intervals point to a problem.
+- **Tested at:** patches 0001-0006 on two units, one in service; all seven
+  on the spare and then on two stations in service, one of them for 10
+  hours at 24 MSPS with no blocks lost.
 
 ## Source
 
