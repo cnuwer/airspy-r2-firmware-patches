@@ -1,0 +1,334 @@
+From a56e3259d4ed338a20a559ea22533b0729b9240a Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Sat, 12 Dec 2026 13:37:28 -0500
+Subject: [PATCH 12/12] Add an RF level meter
+
+After moving each block out of the DMA ring, the M4 measures a slice of
+it, still in the DMA ring and in the bank the DMA isn't writing: 256
+samples up to 20 MSPS, 128 above. SSUB16 and SMLAD handle two samples
+per instruction, so a slice costs about 6 us (3 at 24 MSPS). Each
+slice's AC power, around its own mean, lands in one of 64 bins of 1 dB
+(below -63 dBFS, then -63 to -1 dBFS in steps, then -1 dBFS and up;
+0 dBFS is an RMS of 2048 codes, as in tools/adc_headroom.py), and its
+mean goes into a DC sum in 1/16 code. All counters are free-running;
+the host takes percentiles of the changes over an interval. Most slices
+hold only noise, so the median is the noise level and the 10th
+percentile sits a steady 0.8 dB under it (0.9 dB for 128-sample
+slices); the 99th percentile shows the busiest 1%.
+
+The meter only uses spare time: a slice is taken only if the previous
+block's move, plus the slice, stays within 90% of the time between
+blocks; otherwise meter_skipped counts it. No slices are taken during
+the tuner setup at a start, or for 3 blocks after it or after a stall
+restart, whose first blocks can still hold setup samples or the cleared
+ring.
+
+Stats version 9, 508 bytes. The reply now spans the ring word, 7 spare
+words and the slot table (internal_v9), so neither moves; the meter
+follows them. The USB core grows by 4 bytes (clang estimate): the reply
+length no longer fits an 8-bit immediate.
+
+Checked before hardware: a model of the integer arithmetic on synthetic
+Gaussian noise at -55, -42 and -30 dBFS with DC offsets of +8 and -5
+put the median within 0.05 dB of the true RMS and the DC within 0.05
+code, for both slice lengths.
+
+Measured on an Airspy R2 (spare, macOS host), built with the
+documented toolchain: the USB core grows by 8 bytes, to 12,252 of
+12,288. 20 MSPS packed: load 74% (70% before), every block measured,
+slowest move 165 us of 205, no slow M4 blocks. 24 MSPS packed: load
+87%, half the blocks measured as the guard intends, slowest move 165 us
+of 171, no slow M4 blocks. Against tools/adc_headroom.py on 16-bit
+captures of the same stream: median -49.7 dBFS against an RMS of -49.8
+at gain 19, -55.4 against -55.6 at gain 10, DC +8.3 codes against +8.4
+and +8.3. The DC read +15.0 at 24 MSPS, where the ADC runs at bias
+current 1, matching the +15.1 measured for 0003.
+---
+ airspy_m4/airspy_m4.c | 124 ++++++++++++++++++++++++++++++++++++++++++
+ common/airspy_stats.h |  56 ++++++++++++++++---
+ 2 files changed, 171 insertions(+), 9 deletions(-)
+
+diff --git a/airspy_m4/airspy_m4.c b/airspy_m4/airspy_m4.c
+index ccd4007..09ca3b2 100644
+--- a/airspy_m4/airspy_m4.c
++++ b/airspy_m4/airspy_m4.c
+@@ -473,6 +473,115 @@ void set_packing_state(uint8_t state)
+   }
+ }
+ 
++/*
++  RF level meter (see AIRSPY_METER_xxx in airspy_stats.h). Main loop only.
++  meter_words: slice length in 32-bit words (two samples each), 0 = off.
++  meter_budget: a slice is taken only if the previous block's move, plus
++  the slice, stays within 90% of the time between blocks.
++*/
++static uint32_t meter_words = 0;
++static uint32_t meter_budget = 0;
++static uint32_t prev_move_cycles = 0;
++/* Blocks to leave out after the tuner setup or a stall restart: the first
++   ones moved may still hold setup samples, or the cleared DMA ring */
++static uint32_t meter_hold = 0;
++#define METER_HOLD_BLOCKS (3)
++
++/* Bin edges: AC power x 256, in ADC codes squared, at -63..-1 dBFS (2^30 = 0 dBFS) */
++static const uint32_t meter_edges[AIRSPY_METER_BINS - 1] =
++{
++         538UL,        677UL,        853UL,       1074UL,       1352UL,       1702UL,
++        2142UL,       2697UL,       3395UL,       4275UL,       5381UL,       6775UL,
++        8529UL,      10737UL,      13518UL,      17018UL,      21424UL,      26971UL,
++       33955UL,      42746UL,      53815UL,      67749UL,      85290UL,     107374UL,
++      135176UL,     170177UL,     214240UL,     269712UL,     339547UL,     427464UL,
++      538146UL,     677485UL,     852903UL,    1073742UL,    1351761UL,    1701766UL,
++     2142397UL,    2697118UL,    3395470UL,    4274643UL,    5381457UL,    6774853UL,
++     8529034UL,   10737418UL,   13517609UL,   17017661UL,   21423966UL,   26971175UL,
++    33954698UL,   42746432UL,   53814569UL,   67748529UL,   85290345UL,  107374182UL,
++   135176087UL,  170176611UL,  214239660UL,  269711752UL,  339546978UL,  427464319UL,
++   538145694UL,  677485290UL,  852903448UL
++};
++
++/* At each (re)start: slice length and budget for this rate and packing */
++static void meter_setup(void)
++{
++  uint32_t khz = shared_stats->adc_rate_hz / 1000;
++  uint32_t samples = use_packing ? 4096 : 8192; /* per DMA block */
++
++  meter_words = (shared_stats->adc_rate_hz > AIRSPY_METER_FULL_HZ) ?
++                AIRSPY_METER_SAMPLES / 4 : AIRSPY_METER_SAMPLES / 2;
++  meter_budget = 0;
++  if(khz != 0)
++  {
++    uint32_t period = (samples * (AIRSPY_M4_STREAM_HZ / 1000)) / khz;
++    meter_budget = period - period / 10 - meter_words * 8;
++  }
++  prev_move_cycles = 0;
++}
++
++/*
++  Measure one slice: w points at the block just moved, still in the DMA
++  ring (in the bank the DMA isn't writing). Two 12-bit samples per word, in
++  the low 12 bits of each half: SSUB16 centres both on zero, SMLAD adds
++  both squares (at most 256 x 2048^2 = 2^30 per slice) or both values.
++*/
++static void meter_slice(const uint32_t *w)
++{
++  const uint32_t mid = 0x08000800UL, ones = 0x00010001UL;
++  uint32_t n = meter_words;
++  int32_t sq = 0, sum = 0;
++  int64_t ac;
++  uint32_t v, lo = 0, hi = AIRSPY_METER_BINS - 1;
++
++  while(n)
++  {
++    uint32_t a = w[0], b = w[1], c = w[2], d = w[3];
++
++    __asm__("ssub16 %0, %0, %1" : "+r"(a) : "r"(mid));
++    __asm__("ssub16 %0, %0, %1" : "+r"(b) : "r"(mid));
++    __asm__("ssub16 %0, %0, %1" : "+r"(c) : "r"(mid));
++    __asm__("ssub16 %0, %0, %1" : "+r"(d) : "r"(mid));
++    __asm__("smlad %0, %1, %1, %0" : "+r"(sq) : "r"(a));
++    __asm__("smlad %0, %1, %1, %0" : "+r"(sq) : "r"(b));
++    __asm__("smlad %0, %1, %1, %0" : "+r"(sq) : "r"(c));
++    __asm__("smlad %0, %1, %1, %0" : "+r"(sq) : "r"(d));
++    __asm__("smlad %0, %1, %2, %0" : "+r"(sum) : "r"(a), "r"(ones));
++    __asm__("smlad %0, %1, %2, %0" : "+r"(sum) : "r"(b), "r"(ones));
++    __asm__("smlad %0, %1, %2, %0" : "+r"(sum) : "r"(c), "r"(ones));
++    __asm__("smlad %0, %1, %2, %0" : "+r"(sum) : "r"(d), "r"(ones));
++    w += 4;
++    n -= 4;
++  }
++
++  /* AC power x 256 = (N * sum of squares - sum^2) * 256 / N^2, N = 256 or 128 samples */
++  if(meter_words == AIRSPY_METER_SAMPLES / 2)
++  {
++    ac = ((int64_t)sq << 8) - (int64_t)sum * sum;
++    v = (ac > 0) ? (uint32_t)(ac >> 8) : 0;
++    shared_stats->meter_dc_sum += (uint32_t)(sum >> 4); /* mean in 1/16 code */
++  }
++  else
++  {
++    ac = ((int64_t)sq << 7) - (int64_t)sum * sum;
++    v = (ac > 0) ? (uint32_t)(ac >> 6) : 0;
++    shared_stats->meter_dc_sum += (uint32_t)(sum >> 3);
++  }
++
++  /* Bin = number of edges at or below v */
++  while(lo < hi)
++  {
++    uint32_t mid_bin = (lo + hi) / 2;
++
++    if(meter_edges[mid_bin] <= v)
++      lo = mid_bin + 1;
++    else
++      hi = mid_bin;
++  }
++  shared_stats->meter_hist[lo]++;
++  shared_stats->meter_slices++;
++}
++
+ void adchs_start(uint8_t chan_num)
+ {
+   int i;
+@@ -502,6 +611,7 @@ void adchs_start(uint8_t chan_num)
+   adchs_first_block = 1;
+   tuner_setup_seq = AIRSPY_SHARED_M0_LAST_SENT; /* set by clr_usb_buffer_offset() above */
+   tuner_setup = 1;
++  meter_setup();
+   stall_test_dead = 0; /* a test's dead stream ends with the stream */
+ 
+   led_on();
+@@ -558,6 +668,7 @@ static void adchs_restart(void)
+     last_offset_m4 = ADCHS_DATA_TRANSFER_SIZE_BYTE;
+     stream_gen++;
+     shared_stats->stream_restarts++;
++    meter_hold = METER_HOLD_BLOCKS;
+ 
+     ADCHS_init(adc_crs_select());
+     ADCHS_desc_init(DEFAULT_ADCHS_CHAN);
+@@ -915,6 +1026,18 @@ int main(void)
+                    USB_DATA_TRANSFER_SIZE_BYTE / 4);
+         words = USB_DATA_TRANSFER_SIZE_BYTE / 4;
+       }
++      /* RF level meter: a slice of the block just read, once the tuner is set up */
++      if(tuner_setup)
++        meter_hold = METER_HOLD_BLOCKS;
++      else if(meter_hold != 0)
++        meter_hold--;
++      else if(meter_words != 0)
++      {
++        if(prev_move_cycles < meter_budget)
++          meter_slice((const uint32_t*)&adchs_dma_ring[offset]);
++        else
++          shared_stats->meter_skipped++;
++      }
+       /* Did the DMA finish another block while we were reading this one? */
+       if(shared_stats->dma_blocks != dma_before)
+         shared_stats->m4_slow_blocks++;
+@@ -927,6 +1050,7 @@ int main(void)
+         last_offset_m4 = offset;
+       }
+       cycles = SCS_DWT_CYCCNT - cycles;
++      prev_move_cycles = cycles;
+       busy_cycles_left += cycles;
+       shared_stats->m4_busy_us += busy_cycles_left / CYCLES_PER_US;
+       busy_cycles_left %= CYCLES_PER_US;
+diff --git a/common/airspy_stats.h b/common/airspy_stats.h
+index b9253b8..325629e 100644
+--- a/common/airspy_stats.h
++++ b/common/airspy_stats.h
+@@ -22,6 +22,7 @@
+ #ifndef __AIRSPY_STATS_H__
+ #define __AIRSPY_STATS_H__
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ #ifdef __cplusplus
+@@ -103,7 +104,7 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+  * bits 15..0 = distance between blocks in the ring (16 KiB unpacked, 8 KiB
+  * packed), bits 31..16 = number of block slots in the ring.
+  */
+-#define AIRSPY_RING_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 36) /* right after the stats */
++#define AIRSPY_RING_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 36) /* inside the reply from version 9 */
+ #define AIRSPY_SHARED_RING \
+   (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_RING_WORD_OFFSET)))
+ #define AIRSPY_RING_WORD(stride, slots) ((((uint32_t)(slots)) << 16) | ((uint32_t)(stride) & 0xFFFFUL))
+@@ -114,7 +115,8 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+ /*
+  * Counters, returned as-is by the AIRSPY_GET_STATS vendor request
+  * (device to host, little-endian; 64 bytes up to version 2, 80 in 3,
+- * 104 in 4, 124 in 5, 132 in 6, 136 in 7, 144 from 8). Fields are only ever added at the end. The size
++ * 104 in 4, 124 in 5, 132 in 6, 136 in 7, 144 in 8, 508 from 9). Fields are only ever
++ * added at the end. The size
+  * must not be a multiple of 64 (the control endpoint's packet size): this
+  * USB stack sends no zero-length packet, so a host that asked for more
+  * would wait for the end of the reply until it timed out.
+@@ -125,13 +127,14 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+  * two reads. Fields are updated while being read, so one reply can mix
+  * values from slightly different moments.
+  */
+-#define AIRSPY_STATS_VERSION (8) /* 2: reserved field became adc_hot_blocks
++#define AIRSPY_STATS_VERSION (9) /* 2: reserved field became adc_hot_blocks
+                                      3: ADC bias current (CRS) and ADC rate
+                                      4: uptime, watchdog and reset history
+                                      5: stalled-stream restarts
+                                      6: blocks left unsent at a stop, stream stops
+                                      7: blocks made while the tuner was set up at a start
+-                                     8: main-core load */
++                                     8: main-core load
++                                     9: RF level meter */
+ 
+ /*
+  * "Hot" threshold for adc_hot_blocks, in ADC codes from mid-scale (2048).
+@@ -256,8 +259,35 @@ typedef struct
+                                  main core's load. Wraps after 71 minutes of busy time. */
+   uint32_t m4_block_max_cycles; /* M4: most CPU cycles one block's move has taken since boot
+                                  (at AIRSPY_M4_STREAM_HZ) */
++  /* Version 9 */
++  uint32_t internal_v9[24];   /* not counters: the ring word, 7 spare words and the slot table
++                                 (below), which the reply now spans so that neither has to move:
++                                 the M0 reaches both with code it has no room to change */
++  /* RF level meter (AIRSPY_METER_xxx): free-running, so the host works with changes */
++  uint32_t meter_slices;      /* M4: slices measured */
++  uint32_t meter_skipped;     /* M4: slices skipped because the main core was busy */
++  uint32_t meter_dc_sum;      /* M4: sum of the slices' means, in 1/16 ADC code, signed 32-bit */
++  uint32_t meter_hist[64];    /* M4: slices by power (AIRSPY_METER_BINS) */
+ } airspy_stats_t;
+ 
++/*
++ * RF level meter. After moving each block out of the DMA ring, the M4
++ * measures a slice of it: AIRSPY_METER_SAMPLES samples up to
++ * AIRSPY_METER_FULL_HZ, half that above. Each slice's AC power (around its
++ * own mean) lands in a 1 dB bin of meter_hist, its mean in meter_dc_sum.
++ * dBFS as in tools/adc_headroom.py: 0 dBFS is an RMS of 2048 codes.
++ * Bin 0: below AIRSPY_METER_LOW_DBFS; bin k (1..62): from LOW-1+k up to
++ * LOW+k dBFS; bin 63: LOW+62 dBFS and up. Most slices hold only noise, so
++ * a low percentile of the histogram is the noise floor.
++ * A slice is skipped (meter_skipped) when the previous block's move took
++ * so long that one more slice could crowd the next block; none are taken
++ * while the tuner is being set up.
++ */
++#define AIRSPY_METER_BINS     (64)
++#define AIRSPY_METER_LOW_DBFS (-63)
++#define AIRSPY_METER_SAMPLES  (256)
++#define AIRSPY_METER_FULL_HZ  (20000000UL)
++
+ /* M4 clock while streaming: PLL1 high speed, 20 MHz x 7 */
+ #define AIRSPY_M4_STREAM_HZ (140000000UL)
+ 
+@@ -339,12 +369,20 @@ typedef struct
+   ((volatile airspy_retained_t *)((&cm4_data_share) + AIRSPY_RETAINED_WORD_OFFSET))
+ 
+ /*
+- * Compile-time checks: 144-byte reply (not a multiple of 64), its internal
+- * words are the ones the macros above use, no overlap, everything fits in
+- * the 1 KiB page
++ * Compile-time checks: 508-byte reply (not a multiple of 64), its internal
++ * words are the ones the macros above use, everything fits in the 1 KiB
++ * page below the reset history
+  */
+ /* Version and size change together: a new layout needs both bumped */
+-typedef char airspy_stats_size_check[(AIRSPY_STATS_VERSION == 8 && sizeof(airspy_stats_t) == 144) ? 1 : -1];
++typedef char airspy_stats_size_check[(AIRSPY_STATS_VERSION == 9 && sizeof(airspy_stats_t) == 508) ? 1 : -1];
++typedef char airspy_stats_v9_check[
++  (offsetof(airspy_stats_t, internal_v9) ==
++     (AIRSPY_RING_WORD_OFFSET - AIRSPY_STATS_WORD_OFFSET) * 4 &&
++   AIRSPY_SLOT_TABLE_WORD_OFFSET == AIRSPY_RING_WORD_OFFSET + 8 &&
++   AIRSPY_SLOT_TABLE_WORD_OFFSET + AIRSPY_SLOT_TABLE_MAX == AIRSPY_RING_WORD_OFFSET + 24 &&
++   offsetof(airspy_stats_t, meter_slices) ==
++     (AIRSPY_SLOT_TABLE_WORD_OFFSET + AIRSPY_SLOT_TABLE_MAX - AIRSPY_STATS_WORD_OFFSET) * 4 &&
++   AIRSPY_METER_BINS == 64) ? 1 : -1];
+ typedef char airspy_stats_packet_check[(sizeof(airspy_stats_t) % 64) ? 1 : -1];
+ typedef char airspy_stats_internal_check[
+   ((AIRSPY_M0_LAST_SENT_WORD_OFFSET - AIRSPY_STATS_WORD_OFFSET) * 4 == 104 &&
+@@ -353,7 +391,7 @@ typedef char airspy_stats_internal_check[
+    AIRSPY_TEST_WORD_OFFSET == AIRSPY_M0_LAST_SENT_WORD_OFFSET + 3) ? 1 : -1];
+ typedef char airspy_stats_overlap_check[
+   ((AIRSPY_STATS_WORD_OFFSET * 4 + sizeof(airspy_stats_t)) <=
+-   (AIRSPY_SLOT_TABLE_WORD_OFFSET * 4)) ? 1 : -1];
++   (AIRSPY_RETAINED_WORD_OFFSET * 4)) ? 1 : -1];
+ typedef char airspy_stats_order_check[
+   ((AIRSPY_M0_INFLIGHT_WORD_OFFSET < AIRSPY_M0_HEARTBEAT_WORD_OFFSET) &&
+    (AIRSPY_TEST_WORD_OFFSET < AIRSPY_RING_WORD_OFFSET) &&
+-- 
+2.43.0
+

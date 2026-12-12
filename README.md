@@ -14,8 +14,8 @@ If the firmware ever hangs, the receiver stays plugged in but goes silent.
 And it can only hold about half a millisecond of samples if the computer
 is briefly slow to collect them.
 
-These ten patches to Airspy's firmware ([airspyone_firmware], commit
-`cf1a374`) add six improvements. Your existing software (airspy_adsb,
+These twelve patches to Airspy's firmware ([airspyone_firmware], commit
+`cf1a374`) add seven improvements. Your existing software (airspy_adsb,
 airspy_rx, SDR++, dump1090 and so on) needs no changes: the Airspy looks
 and streams the same. The new features are reached through a few extra USB
 requests that only the tools in this repository use.
@@ -37,6 +37,7 @@ firmware, even from a device that no longer shows up on USB.
 | **ADC current matched to the sample rate** (0003) | At 24 MSPS the ADC now gets the bias current NXP specifies for that speed. Nothing changes at 20 MSPS or below. | Halves the ADC's step-size error at 24 MSPS. | Nothing; it's automatic. `airspy_stats -c` can override it. |
 | **Watchdog** (0004) | If the firmware ever hangs or crashes, the Airspy resets itself within about 5 s, reconnects, and records why. | A crash used to leave the receiver dead until someone unplugged it. | Nothing. Make sure your decoder restarts after a USB reconnect. `airspy_stats` shows the reset history. |
 | **Stalled-stream restart** (0008) | If samples stop coming from the ADC while the firmware itself keeps running, the Airspy restarts the ADC within about a quarter of a second, without a reset, and counts it. If three restarts don't help, the watchdog resets it. | A stream that stopped this way would have stayed silent until the decoder was restarted. It has never been seen; this is insurance. | Nothing. `airspy_stats` shows `stream_restarts`, which should stay 0. |
+| **RF level meter** (0011, 0012) | While your decoder runs, the Airspy measures the signal it receives: the noise level, the level of the busiest 1% (aircraft) and the ADC's DC offset, every few seconds. It also reports how busy its main core is. | LNA, filter, gain and antenna changes become numbers you can compare over days, on more than one station, without stopping a decoder for a capture. | Watch `rf` in `airspy_stats`, or the JSON file. |
 | **Bigger buffer with catch-up** (0005, 0006) | The Airspy keeps four times as much data waiting for USB, and after a hiccup it sends what piled up in order instead of jumping ahead. | In tests, pauses on the computer of up to 1.5 ms (16-bit) or 2.5 ms (packed), which cost stock firmware hundreds of corrupted blocks, now cost nothing. Longer ones are counted exactly. | Nothing. `airspy_stall` measures it. |
 
 Tested on three Airspy R2s: a spare on a macOS host, through every test
@@ -44,7 +45,7 @@ in this README, and two in service on Linux ADS-B stations (airspy_adsb,
 packed). The first ran alongside an identical station left on stock
 firmware: it sent 348 million blocks without losing one, and decoded as
 well as before. Both run 0001-0007 at 20 MSPS; one also ran for 10 hours at 24 MSPS.
-0008 to 0010 were tested on the spare
+0008 to 0012 were tested on the spare
 (see [What was and wasn't verified](#what-was-and-wasnt-verified)). The
 tools run on Linux (including Raspberry Pi) and macOS.
 
@@ -75,7 +76,7 @@ tools run on Linux (including Raspberry Pi) and macOS.
        cc -O2 -Wall -o airspy_stats airspy_stats.c $(pkg-config --cflags --libs libusb-1.0)
        ./airspy_stats -r
 
-   The first line should include `version=7`.
+   The first line should include `version=9`.
 5. **Use it:** start your decoder as usual, then `./airspy_stats -i 60`.
 
 To go back, flash your backup: `airspy_spiflash -w my_backup.bin`
@@ -127,6 +128,8 @@ Then one line per interval, for example over one minute in packed mode:
 | `dma`, `dscr-err` | Hardware errors moving samples; `dscr-err` means a sample was converted before the ADC was fully awake | 0 | Any |
 | `m4-behind`, `m4-slow` | The main core fell behind (shown only when it happens) | absent | Any |
 | `STALLED, restarted` | The stream stopped and the firmware restarted it (patch 0008; shown only when it happens) | absent | Any: samples stopped coming from the ADC for 0.12 s or more |
+| `m4` | How busy the main core was moving samples (patch 0011) | About 74% at 20 MSPS packed, 60% at 20 MSPS 16-bit, 87% at 24 MSPS packed | Well above those, or with `m4-slow` |
+| `rf floor`, `med`, `top`, `dc` | Signal level from the RF level meter (patch 0012), in dBFS: `med` is the noise level, `floor` a steadier figure about 0.8 dB under it, `top` the busiest 1% of the time (aircraft); `dc` is the ADC's DC offset in codes. `(N% measured)` appears when the meter left blocks out because the main core was busy | Depends on your antenna, LNA and gain; DC about +8 at 20 MSPS, +15 at 24 | A `med` that climbs with nothing changed: new interference or a failing LNA |
 | `at start` | Blocks made while the tuner was being set up at a start (patch 0010; shown only when it happens). Never sent, and not a loss | 10 to 40 per start | |
 | `at stop` | Blocks still unsent when the decoder stopped the stream (patch 0009; shown only when it happens). Not a loss: the decoder had stopped reading | A few with `airspy_rx -n`, hundreds when airspy_adsb stops | |
 | `restarted` | The stream was stopped and started in that interval | | Its counts cover only part of the interval |
@@ -161,7 +164,10 @@ patch 0008, each set of counters has `stall_restarts` (`null` before),
 and the watchdog part says whether the last reset was for a stalled
 stream (`stall_reset`). With patch 0009, they also have
 `skipped_at_stop` and `stream_stops`, and with 0010 `skipped_at_start`.
-Each poll
+With 0011, `m4_block_max_us` and, per interval, `m4_load_pct`; with 0012,
+`rf` objects (since the Airspy started, and per interval) with
+`floor_dbfs`, `median_dbfs`, `top_dbfs`, `dc_codes`, and the slices
+measured and skipped. Each poll
 is one small USB control request, which the firmware answers in
 microseconds while streaming carries on.
 
@@ -217,6 +223,11 @@ few counts around a decoder starting or stopping:
   service's name; `airspy_adsb` is the usual one for airspy_adsb). Check
   the name with `systemctl status airspy_adsb` first: for a service that
   doesn't exist, `show` also says `no`.
+- **Did a change at the antenna help?** Note `rf med` and `top` before and
+  after, over the same time of day (traffic changes `top`). A lower `med`
+  at the same gain means less noise reaching the ADC; with two stations on
+  one antenna, compare them side by side. A gain step changes `med` too,
+  so compare at the same gain (section 14).
 - **How much USB hiccup can my setup ride out?** Stop your decoder, then
   run `./airspy_stall` (16-bit) and `./airspy_stall -p 1` (packed). It
   pauses on purpose and reports what was lost (section 8).
@@ -311,6 +322,8 @@ works, followed by a log of what was verified.
 - `0008-Restart-a-stalled-ADC-DMA-stream-in-place.patch`: restarts a stalled ADC and DMA in place, the `stream_restarts` counter, stats version 5, three stall tests (section 10)
 - `0009-Count-blocks-left-at-a-stop-apart-from-real-losses.patch`: blocks still unsent when a stream stops counted in `skipped_at_stop` instead of `skipped`, the `stream_stops` counter, stats version 6 (section 11)
 - `0010-Start-sending-once-the-tuner-is-set-up.patch`: sending starts once the tuner is set up; blocks made during the setup counted in `skipped_at_start`, and their ADC flags left out; stats version 7 (section 12)
+- `0011-Measure-the-main-core-s-load.patch`: the main core's load and its slowest block move, stats version 8 (section 13)
+- `0012-Add-an-RF-level-meter.patch`: RF level meter (noise level, busiest 1%, DC offset) from a slice of every block, stats version 9 (section 14)
 
 Each patch's commit message explains the change and lists what was
 measured on hardware. To build a subset, pass the patches you want:
@@ -429,8 +442,8 @@ directory, so it doesn't need sudo.)
 
 **If the build (manual or script) stops with "region `ram_ahb2' overflowed" (or "will not fit
 in region")**: the USB core (M0) runs from a fixed 16 KiB RAM area, and
-its code and data must fit in 12,288 bytes of it. With all ten patches it
-uses 12,244 (measured), leaving 44. If a later change doesn't fit, the link
+its code and data must fit in 12,288 bytes of it. With all twelve patches
+it uses 12,252 (measured), leaving 36. If a later change doesn't fit, the link
 fails and nothing gets flashed.
 
 ## 3. Flash
@@ -442,11 +455,11 @@ Unplug and replug the Airspy, then check:
     airspy_info
 
 The firmware version comes from `git describe` at build time. A build of
-unpatched `cf1a374` reads `v1.0.0-rc10-6-8-gcf1a374`; a build of all ten
+unpatched `cf1a374` reads `v1.0.0-rc10-6-8-gcf1a374`; a build of all twelve
 patches reads
-`v1.0.0-rc10-6-18-g` plus a commit hash that differs from build to build,
+`v1.0.0-rc10-6-20-g` plus a commit hash that differs from build to build,
 followed by the date of the last patch. `./airspy_stats -r` showing
-`version=7` is the surer check.
+`version=9` is the surer check.
 
 ## 4. Read the counters
 
@@ -923,7 +936,10 @@ doesn't end such a reply with a zero-length packet, and a host asking for
 more would wait until it timed out. A host that asks for 104 bytes still
 gets the version 4 layout. Version 6 (patch 0009) adds `skipped_at_stop`
 and `stream_stops` at bytes 124 and 128, for 132 bytes, and version 7
-(patch 0010) adds `skipped_at_start` at byte 132, for 136.
+(patch 0010) adds `skipped_at_start` at byte 132, for 136. Version 8
+(0011) adds the load counters (144 bytes). Version 9 (0012) makes the
+reply span the ring word, 7 spare words and the slot table, so neither
+moves, and puts the meter after them, from byte 240: 508 bytes.
 
 ## 11. Blocks left at a stop (patch 0009)
 
@@ -997,6 +1013,58 @@ Each line shows the request time, the blocks made by its end and, with
 0010, `dev`, the firmware's own count of them (a block or two lower: the
 tool reads the counters a moment later). The last line should say flags
 during setup in 0.
+
+## 13. Main-core load (patch 0011)
+
+The main core moves every block out of the DMA ring into the send ring,
+packing it on the way in packed mode. 0011 times each move with the
+core's cycle counter and keeps two counters: the total time spent moving
+blocks (airspy_stats shows it as `m4` percent per interval) and the
+slowest single move since the Airspy started (in the health line, against
+the time between blocks).
+
+| Mode | Load | Slowest move | Time between blocks |
+|---|---|---|---|
+| 20 MSPS packed | 70% | 157 µs | 205 µs |
+| 20 MSPS 16-bit | 59% | 255 µs | 410 µs |
+| 24 MSPS packed | 85% | | 171 µs |
+| 24 MSPS 16-bit | 72% (USB overloaded) | | 341 µs |
+
+Packing costs about 145 µs per block at either rate, so 24 MSPS packed
+has the least room. A move must end before the DMA needs that RAM bank
+again; `m4-slow` counts any that didn't.
+
+## 14. RF level meter (patch 0012)
+
+After moving each block, the main core measures a slice of it: 256
+samples up to 20 MSPS, 128 above (6% of all samples at 20 MSPS packed).
+Each slice's power, around its own mean, is counted in a 1 dB step from
+-63 to 0 dBFS, and its mean goes toward the DC offset. 0 dBFS is an RMS of
+2048 codes, as in `adc_headroom.py`. A slice lasts 12.8 µs at 20 MSPS,
+shorter than an ADS-B message, so most slices hold only noise:
+
+- `med`, the median slice, is the noise level;
+- `floor`, the 10th percentile, sits a steady 0.8 dB under it (0.9 dB at
+  24 MSPS) and moves less with traffic;
+- `top`, the 99th percentile, shows the busiest 1%: aircraft, and any
+  interference;
+- `dc` is the average DC offset in ADC codes.
+
+The meter only uses spare time. A slice is taken only if the previous
+move plus the slice stays within 90% of the time between blocks;
+otherwise it's skipped, and airspy_stats shows `(N% measured)`. At 20
+MSPS packed every block is measured; at 24 MSPS packed about half. Nothing
+is measured during the tuner setup at a start, or for 3 blocks after it.
+
+Cost: about 4 points of load (70% to 74% at 20 MSPS packed), 8 bytes of
+USB core.
+
+### Test it (spare Airspy)
+
+Compare the meter with `adc_headroom.py` on the same stream. With the
+antenna disconnected the two should agree within a few tenths of a dB:
+
+    for g in 19 10; do airspy_rx -r cap.raw -t 5 -p 0 -a 20000000 -f 1090 -g $g -n 40000000 >/dev/null 2>&1 & pid=$!; sleep 0.3; ./airspy_stats -i 1 -n 1 | grep -o "rf floor.*"; wait $pid; python3 adc_headroom.py cap.raw | grep -E "RMS|DC offset"; done
 
 ## What was and wasn't verified
 
@@ -1216,6 +1284,19 @@ during setup in 0.
   `long_stall_test.sh` and the 0008 `dma-stop` test passed. An
   airspy_stats built for version 6 read the version 7 firmware and showed
   the counters it knew.
+- Patch 0011, built with the documented toolchain (USB core unchanged):
+  the loads and slowest moves in the section 13 table.
+- Patch 0012: a model of its integer arithmetic on synthetic noise at -55,
+  -42 and -30 dBFS put the median within 0.05 dB of the true RMS and the
+  DC within 0.05 code. Built with the documented toolchain: the USB core
+  grows by 8 bytes, to 12,252 of 12,288. On the spare: 20 MSPS packed,
+  load 74%, every block measured, slowest move 165 µs of 205; 24 MSPS
+  packed, load 87%, half the blocks measured, slowest move 165 µs of 171;
+  no slow main-core blocks in either. Against `adc_headroom.py` on 16-bit
+  captures of the same stream (antenna off): median -49.7 dBFS against an
+  RMS of -49.8 at gain 19, -55.4 against -55.6 at gain 10; DC +8.3 codes
+  against +8.4 and +8.3. At 24 MSPS the DC read +15.0, matching the +15.1
+  measured for 0003 at that bias current.
 
 ### Measuring headroom directly: adc_headroom.py
 

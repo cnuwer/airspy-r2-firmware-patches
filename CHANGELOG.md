@@ -1,6 +1,6 @@
 # Changelog
 
-## Patches 0008 to 0010 (2026-12-12)
+## Patches 0008 to 0012 (2026-12-12)
 
 - The firmware restarts a stalled ADC and DMA in place: about every
   0.12 s while streaming, the main core checks that a new block has
@@ -35,6 +35,13 @@
   and times each start.
 - `airspy_stats` shows blocks made during the setup (`at start N`), in
   the totals, `-r` and the JSON file (`skipped_at_start`).
+- The main core's load and its slowest block move (0011, stats version
+  8), shown by `airspy_stats` as `m4` and in the health line.
+- RF level meter (0012, stats version 9): the main core measures a slice
+  of every block it moves, as spare time allows, and counts slice power
+  in 1 dB steps and the DC offset. `airspy_stats` shows the noise level,
+  a floor, the busiest 1% and the DC offset per interval (`rf`), in the
+  totals and in the JSON file. It matched `adc_headroom.py` within 0.2 dB.
 - fa-funnel 1.0.31 adds a Stall restarts column to its Airspy health card.
 
 ## Tools (2026-12-12)

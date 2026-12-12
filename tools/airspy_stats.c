@@ -41,14 +41,20 @@
 #define AIRSPY_SET_ADC_CRS   29
 #define AIRSPY_TEST_CRASH    30
 #define AIRSPY_TEST_CRASH_KEY 0xC0DE
-#define AIRSPY_STATS_VERSION 7   /* newest version this tool knows (newer ones only add fields) */
+#define AIRSPY_STATS_VERSION 9   /* newest version this tool knows (newer ones only add fields) */
 #define STATS_SIZE           64  /* versions 1 and 2 */
 #define STATS_SIZE_V3        80  /* version 3 */
 #define STATS_SIZE_V4        104 /* version 4 */
 #define STATS_SIZE_V5        124 /* version 5 */
 #define STATS_SIZE_V6        132 /* version 6 */
 #define STATS_SIZE_V7        136 /* version 7 */
-#define STATS_SIZE_MAX       STATS_SIZE_V7
+#define STATS_SIZE_V8        144 /* version 8 */
+#define STATS_SIZE_V9        508 /* version 9 */
+#define STATS_SIZE_MAX       STATS_SIZE_V9
+#define METER_BINS           64  /* RF level meter: 1 dB bins */
+#define METER_LOW_DBFS       (-63) /* bin 0 is below this; bin k covers LOW-1+k to LOW+k dBFS */
+#define METER_OFFSET         240 /* meter fields in the version 9 reply */
+#define M4_STREAM_HZ         140000000.0 /* main-core clock while streaming */
 #define ADC_CRS_MAX          4
 #define ADC_CRS_AUTO         0xFF
 #define ADC_CRS_NONE         0xFF
@@ -114,7 +120,26 @@ typedef struct
   /* version 7 and later (has_v7 set) */
   int has_v7;
   uint32_t skipped_at_start; /* blocks made while the tuner was set up at a start (patch 0010) */
+  /* version 8 and later (has_v8 set) */
+  int has_v8;
+  uint32_t m4_busy_us;       /* main core's time spent moving blocks (patch 0011) */
+  uint32_t m4_block_max_cycles;
+  /* version 9 and later (has_v9 set): RF level meter (patch 0012) */
+  int has_v9;
+  uint32_t meter_slices, meter_skipped, meter_dc_sum;
+  uint32_t meter_hist[METER_BINS];
 } stats_t;
+
+/* RF levels over an interval (or since boot), from the meter's counters */
+typedef struct
+{
+  int valid;              /* at least one slice measured */
+  uint32_t slices, skipped;
+  double floor_dbfs;      /* 10th percentile of slice levels */
+  double median_dbfs;
+  double top_dbfs;        /* 99th percentile: the busiest 1% */
+  double dc_codes;        /* average DC offset, in ADC codes */
+} rf_t;
 
 /* Counter totals carried across device resets while polling */
 typedef struct
@@ -220,6 +245,79 @@ static void decode_stats(const unsigned char *buf, int len, stats_t *s)
     s->has_v7 = 1;
     s->skipped_at_start = rd32(buf + 132);
   }
+  if(s->version >= 8 && len >= STATS_SIZE_V8)
+  {
+    s->has_v8 = 1;
+    s->m4_busy_us = rd32(buf + 136);
+    s->m4_block_max_cycles = rd32(buf + 140);
+  }
+  /* Bytes 144 to 239 are the firmware's internal words, not counters */
+  if(s->version >= 9 && len >= STATS_SIZE_V9)
+  {
+    int k;
+
+    s->has_v9 = 1;
+    s->meter_slices = rd32(buf + METER_OFFSET);
+    s->meter_skipped = rd32(buf + METER_OFFSET + 4);
+    s->meter_dc_sum = rd32(buf + METER_OFFSET + 8);
+    for(k = 0; k < METER_BINS; k++)
+      s->meter_hist[k] = rd32(buf + METER_OFFSET + 12 + 4 * k);
+  }
+}
+
+/* q-quantile of slice levels in dBFS, straight-line within a 1 dB bin */
+static double meter_quantile(const uint32_t *h, uint32_t n, double q)
+{
+  double t = q * n, c = 0;
+  int k;
+
+  for(k = 0; k < METER_BINS; k++)
+  {
+    if(h[k] && c + h[k] >= t)
+      return METER_LOW_DBFS - 1 + k + (t - c) / h[k];
+    c += h[k];
+  }
+  return METER_LOW_DBFS - 1 + METER_BINS;
+}
+
+/* RF levels from a to b (a zeroed: since boot) */
+static rf_t rf_between(const stats_t *a, const stats_t *b)
+{
+  rf_t r;
+  uint32_t h[METER_BINS];
+  int k;
+
+  memset(&r, 0, sizeof(r));
+  if(!b->has_v9)
+    return r;
+  r.slices = b->meter_slices - a->meter_slices;
+  r.skipped = b->meter_skipped - a->meter_skipped;
+  for(k = 0; k < METER_BINS; k++)
+    h[k] = b->meter_hist[k] - a->meter_hist[k];
+  if(r.slices == 0)
+    return r;
+  r.valid = 1;
+  r.floor_dbfs = meter_quantile(h, r.slices, 0.10);
+  r.median_dbfs = meter_quantile(h, r.slices, 0.50);
+  r.top_dbfs = meter_quantile(h, r.slices, 0.99);
+  r.dc_codes = (int32_t)(b->meter_dc_sum - a->meter_dc_sum) / 16.0 / r.slices;
+  return r;
+}
+
+/* Main-core load over an interval, in percent (-1: unknown) */
+static double m4_load_pct(const stats_t *a, const stats_t *b, double seconds)
+{
+  if(!b->has_v8 || !a->has_v8 || seconds <= 0)
+    return -1.0;
+  return (b->m4_busy_us - a->m4_busy_us) / (seconds * 1e4);
+}
+
+/* Time between DMA blocks at the current rate, in microseconds (0: unknown) */
+static double block_period_us(const stats_t *s)
+{
+  if(!s->has_v3 || s->adc_rate_hz == 0)
+    return 0.0;
+  return 1e6 * ((s->flags & FLAG_PACKING) ? 4096.0 : 8192.0) / s->adc_rate_hz;
 }
 
 /* Returns 0 on success, a libusb error code otherwise */
@@ -328,6 +426,8 @@ static void print_header(void)
          "at start / at stop = blocks made while the tuner was set up at a start, or\n"
          "still unsent when the decoder stopped the stream (not losses);\n"
          "hot = ADC blocks with a sample past -3 dBFS (tuner near/into compression);\n"
+         "rf = signal level from slices of each block: floor (10th percentile, about\n"
+         "0.8 dB under the noise level), median, top (busiest 1%%), DC offset in codes;\n"
          "clip = ADC blocks at the ADC rails (rare: the tuner limits first);\n"
          "fifo/dma = hardware errors. Ignore lines marked off or restarted.\n\n");
 }
@@ -383,6 +483,19 @@ static void print_interval(device_t *d, const stats_t *s, double t)
 
   if(s->m4_slow_blocks != p->m4_slow_blocks)
     printf(" | m4-slow %u", s->m4_slow_blocks - p->m4_slow_blocks);
+  if(s->has_v8 && (s->flags & FLAG_STREAMING))
+    printf(" | m4 %.0f%%", m4_load_pct(p, s, dt));
+  {
+    rf_t rf = rf_between(p, s);
+
+    if(rf.valid)
+    {
+      printf(" | rf floor %.1f med %.1f top %.1f dBFS dc %+.1f", rf.floor_dbfs, rf.median_dbfs,
+             rf.top_dbfs, rf.dc_codes);
+      if(rf.skipped * 200 > rf.slices + rf.skipped)
+        printf(" (%.0f%% measured)", 100.0 * rf.slices / (rf.slices + rf.skipped));
+    }
+  }
   if(s->stream_restarts != p->stream_restarts)
     printf(" | STALLED, restarted x%u", s->stream_restarts - p->stream_restarts);
   if(s->skipped_at_start != p->skipped_at_start)
@@ -442,6 +555,15 @@ static void print_totals(device_t *d)
   if(d->resets_seen)
     printf(", device resets %d", d->resets_seen);
   printf("\n");
+  {
+    rf_t rf = rf_between(&d->first, &d->prev);
+
+    if(rf.valid)
+      printf("%s RF level over the run: floor %.1f, median %.1f, busiest 1%% %.1f dBFS, DC %+.2f "
+             "codes, %u slices (%.1f%% of blocks measured)\n", d->serial, rf.floor_dbfs,
+             rf.median_dbfs, rf.top_dbfs, rf.dc_codes, rf.slices,
+             100.0 * rf.slices / (rf.slices + rf.skipped));
+  }
 }
 
 /* "3d04h", "2h05m", "4m10s", "35s" */
@@ -481,6 +603,14 @@ static void print_health(const device_t *d, const stats_t *s)
   if(s->has_v5 && s->stream_restarts)
     printf(", stream restarted after a stall %u time%s since it started", s->stream_restarts,
            (s->stream_restarts == 1) ? "" : "s");
+  if(s->has_v8 && s->m4_block_max_cycles)
+  {
+    double us = s->m4_block_max_cycles / (M4_STREAM_HZ / 1e6), period = block_period_us(s);
+
+    printf(", slowest block move %.0f us", us);
+    if(period > 0)
+      printf(" (%.0f%% of the %.0f us between blocks)", 100.0 * us / period, period);
+  }
   printf("\n");
 }
 
@@ -516,6 +646,19 @@ static void print_raw(const device_t *d, const stats_t *s)
            s->stream_stops);
   if(s->has_v7)
     printf("serial=%s skipped_at_start=%u\n", d->serial, s->skipped_at_start);
+  if(s->has_v8)
+    printf("serial=%s m4_busy_us=%u m4_block_max_cycles=%u\n", d->serial, s->m4_busy_us,
+           s->m4_block_max_cycles);
+  if(s->has_v9)
+  {
+    int k;
+
+    printf("serial=%s meter_slices=%u meter_skipped=%u meter_dc_sum=%d meter_hist=", d->serial,
+           s->meter_slices, s->meter_skipped, (int32_t)s->meter_dc_sum);
+    for(k = 0; k < METER_BINS; k++)
+      printf("%s%u", k ? "," : "", s->meter_hist[k]);
+    printf("\n");
+  }
 }
 
 /* Open the Airspy whose serial is exactly this one; NULL if it is not there */
@@ -586,6 +729,24 @@ static void json_counters(FILE *f, const char *name, const stats_t *a, const sta
     fprintf(f, ",\"skipped_at_start\":null");
 }
 
+/* "name":{...} for RF levels, or "name":null (no meter, or nothing measured yet) */
+static void json_rf(FILE *f, const char *name, const stats_t *a, const stats_t *b)
+{
+  rf_t rf = rf_between(a, b);
+
+  if(!b->has_v9)
+  {
+    fprintf(f, "\"%s\":null,", name);
+    return;
+  }
+  fprintf(f, "\"%s\":{\"slices\":%u,\"skipped\":%u,", name, rf.slices, rf.skipped);
+  if(rf.valid)
+    fprintf(f, "\"floor_dbfs\":%.2f,\"median_dbfs\":%.2f,\"top_dbfs\":%.2f,\"dc_codes\":%.2f},",
+            rf.floor_dbfs, rf.median_dbfs, rf.top_dbfs, rf.dc_codes);
+  else
+    fprintf(f, "\"floor_dbfs\":null,\"median_dbfs\":null,\"top_dbfs\":null,\"dc_codes\":null},");
+}
+
 static void json_device(FILE *f, const device_t *d, double now)
 {
   static const stats_t zero;
@@ -636,6 +797,11 @@ static void json_device(FILE *f, const device_t *d, double now)
             s->fault_pc, s->prev_uptime_s, (s->wdt_flags & WDT_STALL) ? "true" : "false");
   else
     fprintf(f, "\"uptime_s\":null,\"watchdog\":null,");
+  if(s->has_v8)
+    fprintf(f, "\"m4_block_max_us\":%.1f,", s->m4_block_max_cycles / (M4_STREAM_HZ / 1e6));
+  else
+    fprintf(f, "\"m4_block_max_us\":null,");
+  json_rf(f, "rf", &zero, s);
 
   json_counters(f, "device", &zero, s);
   fprintf(f, "},");
@@ -645,8 +811,15 @@ static void json_device(FILE *f, const device_t *d, double now)
     double dt = d->prev_time - d->before_time;
     uint32_t dma = s->dma_blocks - d->before.dma_blocks;
 
+    double load = m4_load_pct(&d->before, s, dt);
+
     fprintf(f, "\"interval\":{\"seconds\":%.1f,\"msps\":%.3f,", dt,
             dt > 0 ? dma * samples_per_dma_block(s) / dt / 1e6 : 0.0);
+    if(load >= 0)
+      fprintf(f, "\"m4_load_pct\":%.1f,", load);
+    else
+      fprintf(f, "\"m4_load_pct\":null,");
+    json_rf(f, "rf", &d->before, s);
     json_counters(f, "counts", &d->before, s);
     fprintf(f, "}},");
   }
