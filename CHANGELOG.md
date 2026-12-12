@@ -1,6 +1,6 @@
 # Changelog
 
-## Patches 0008 and 0009 (2026-12-12)
+## Patches 0008 to 0010 (2026-12-12)
 
 - The firmware restarts a stalled ADC and DMA in place: about every
   0.12 s while streaming, the main core checks that a new block has
@@ -22,6 +22,19 @@
   dropped 13 blocks (packed) from the counts.
 - `airspy_stats` shows blocks left at a stop (`at stop N`), in the totals,
   `-r` and the JSON file (`skipped_at_stop`, `stream_stops`).
+- Sending starts once the tuner is set up (0010). The USB core sets the
+  tuner up after the ADC has started, which takes 2.7 to 8.5 ms (1 to 6
+  filter-calibration tries), and most starts made more blocks meanwhile
+  than the ring keeps: decoders lost the excess as skipped blocks, got
+  samples from the setup, and could get the first block late or
+  overwritten. Those blocks are now never sent and counted in
+  `skipped_at_start` (stats version 7), and their range, descriptor and
+  hot flags are left out. This was the "first stream after power-up" and
+  the clip at a start in Known behaviour.
+- `tools/airspy_start.c`: starts and stops the stream without reading it
+  and times each start.
+- `airspy_stats` shows blocks made during the setup (`at start N`), in
+  the totals, `-r` and the JSON file (`skipped_at_start`).
 - fa-funnel 1.0.31 adds a Stall restarts column to its Airspy health card.
 
 ## Tools (2026-12-12)

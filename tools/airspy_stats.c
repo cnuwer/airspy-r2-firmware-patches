@@ -41,13 +41,14 @@
 #define AIRSPY_SET_ADC_CRS   29
 #define AIRSPY_TEST_CRASH    30
 #define AIRSPY_TEST_CRASH_KEY 0xC0DE
-#define AIRSPY_STATS_VERSION 6   /* newest version this tool knows (newer ones only add fields) */
+#define AIRSPY_STATS_VERSION 7   /* newest version this tool knows (newer ones only add fields) */
 #define STATS_SIZE           64  /* versions 1 and 2 */
 #define STATS_SIZE_V3        80  /* version 3 */
 #define STATS_SIZE_V4        104 /* version 4 */
 #define STATS_SIZE_V5        124 /* version 5 */
 #define STATS_SIZE_V6        132 /* version 6 */
-#define STATS_SIZE_MAX       STATS_SIZE_V6
+#define STATS_SIZE_V7        136 /* version 7 */
+#define STATS_SIZE_MAX       STATS_SIZE_V7
 #define ADC_CRS_MAX          4
 #define ADC_CRS_AUTO         0xFF
 #define ADC_CRS_NONE         0xFF
@@ -110,13 +111,16 @@ typedef struct
   int has_v6;
   uint32_t skipped_at_stop;  /* blocks still unsent when the host stopped streaming (patch 0009) */
   uint32_t stream_stops;
+  /* version 7 and later (has_v7 set) */
+  int has_v7;
+  uint32_t skipped_at_start; /* blocks made while the tuner was set up at a start (patch 0010) */
 } stats_t;
 
 /* Counter totals carried across device resets while polling */
 typedef struct
 {
   uint64_t sent, skipped, late, overrun, hot, dma, over, under, fifo, dmaerr, dscr, starts, stalls;
-  uint64_t at_stop, stops;
+  uint64_t at_stop, stops, at_start;
 } totals_t;
 
 typedef struct
@@ -210,6 +214,11 @@ static void decode_stats(const unsigned char *buf, int len, stats_t *s)
     s->has_v6 = 1;
     s->skipped_at_stop = rd32(buf + 124);
     s->stream_stops = rd32(buf + 128);
+  }
+  if(s->version >= 7 && len >= STATS_SIZE_V7)
+  {
+    s->has_v7 = 1;
+    s->skipped_at_start = rd32(buf + 132);
   }
 }
 
@@ -316,7 +325,8 @@ static void print_header(void)
 {
   printf("Counts are per interval. skipped = blocks never sent (lost); late = sent while\n"
          "being overwritten (at risk); overrun = sent after being overwritten (corrupted);\n"
-         "at stop = blocks still unsent when the decoder stopped the stream (not a loss);\n"
+         "at start / at stop = blocks made while the tuner was set up at a start, or\n"
+         "still unsent when the decoder stopped the stream (not losses);\n"
          "hot = ADC blocks with a sample past -3 dBFS (tuner near/into compression);\n"
          "clip = ADC blocks at the ADC rails (rare: the tuner limits first);\n"
          "fifo/dma = hardware errors. Ignore lines marked off or restarted.\n\n");
@@ -375,6 +385,8 @@ static void print_interval(device_t *d, const stats_t *s, double t)
     printf(" | m4-slow %u", s->m4_slow_blocks - p->m4_slow_blocks);
   if(s->stream_restarts != p->stream_restarts)
     printf(" | STALLED, restarted x%u", s->stream_restarts - p->stream_restarts);
+  if(s->skipped_at_start != p->skipped_at_start)
+    printf(" | at start %u", s->skipped_at_start - p->skipped_at_start);
   if(s->skipped_at_stop != p->skipped_at_stop)
     printf(" | at stop %u", s->skipped_at_stop - p->skipped_at_stop);
   if(s->stream_starts != p->stream_starts)
@@ -402,6 +414,7 @@ static void totals_add(totals_t *t, const stats_t *a, const stats_t *b)
   t->stalls += b->stream_restarts - a->stream_restarts;
   t->at_stop += b->skipped_at_stop - a->skipped_at_stop;
   t->stops += b->stream_stops - a->stream_stops;
+  t->at_start += b->skipped_at_start - a->skipped_at_start;
 }
 
 static void print_totals(device_t *d)
@@ -421,6 +434,8 @@ static void print_totals(device_t *d)
          (unsigned long long)t.dmaerr, (unsigned long long)t.dscr, (unsigned long long)t.starts);
   if(d->prev.has_v5)
     printf(", stall restarts %llu", (unsigned long long)t.stalls);
+  if(d->prev.has_v7)
+    printf(", made during tuner setup %llu", (unsigned long long)t.at_start);
   if(d->prev.has_v6)
     printf(", left at stop %llu over %llu stop%s", (unsigned long long)t.at_stop,
            (unsigned long long)t.stops, (t.stops == 1) ? "" : "s");
@@ -499,6 +514,8 @@ static void print_raw(const device_t *d, const stats_t *s)
   if(s->has_v6)
     printf("serial=%s skipped_at_stop=%u stream_stops=%u\n", d->serial, s->skipped_at_stop,
            s->stream_stops);
+  if(s->has_v7)
+    printf("serial=%s skipped_at_start=%u\n", d->serial, s->skipped_at_start);
 }
 
 /* Open the Airspy whose serial is exactly this one; NULL if it is not there */
@@ -563,6 +580,10 @@ static void json_counters(FILE *f, const char *name, const stats_t *a, const sta
             b->skipped_at_stop - a->skipped_at_stop, b->stream_stops - a->stream_stops);
   else
     fprintf(f, ",\"skipped_at_stop\":null,\"stream_stops\":null");
+  if(b->has_v7)
+    fprintf(f, ",\"skipped_at_start\":%u", b->skipped_at_start - a->skipped_at_start);
+  else
+    fprintf(f, ",\"skipped_at_start\":null");
 }
 
 static void json_device(FILE *f, const device_t *d, double now)
@@ -646,10 +667,14 @@ static void json_device(FILE *f, const device_t *d, double now)
   else
     fprintf(f, "\"stall_restarts\":null,");
   if(s->has_v6)
-    fprintf(f, "\"skipped_at_stop\":%llu,\"stream_stops\":%llu}}",
+    fprintf(f, "\"skipped_at_stop\":%llu,\"stream_stops\":%llu,",
             (unsigned long long)t.at_stop, (unsigned long long)t.stops);
   else
-    fprintf(f, "\"skipped_at_stop\":null,\"stream_stops\":null}}");
+    fprintf(f, "\"skipped_at_stop\":null,\"stream_stops\":null,");
+  if(s->has_v7)
+    fprintf(f, "\"skipped_at_start\":%llu}}", (unsigned long long)t.at_start);
+  else
+    fprintf(f, "\"skipped_at_start\":null}}");
 }
 
 static void write_json(const char *path, const device_t *devs, int n_dev, double interval)
@@ -713,7 +738,7 @@ static int stats_usable(const stats_t *s)
 {
   return !(s->version < 1 || s->size < STATS_SIZE ||
            (s->version >= 3 && !s->has_v3) || (s->version >= 4 && !s->has_v4) ||
-           (s->version >= 5 && !s->has_v5) || (s->version >= 6 && !s->has_v6));
+           (s->version >= 5 && !s->has_v5) || (s->version >= 6 && !s->has_v6) || (s->version >= 7 && !s->has_v7));
 }
 
 /*

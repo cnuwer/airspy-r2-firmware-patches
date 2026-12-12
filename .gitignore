@@ -9,6 +9,7 @@ cache/
 # Tools built in place
 tools/airspy_stats
 tools/airspy_stall
+tools/airspy_start
 tools/seqsim
 
 __pycache__/
