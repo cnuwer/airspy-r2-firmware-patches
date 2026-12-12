@@ -97,6 +97,7 @@ Airspy's udev rules on Linux).
 | `./airspy_stats -r` | All raw counters once, as `name=value`. |
 | `./airspy_stats -s 4513 -i 60` | One device, picked by the last digits of its serial. |
 | `nohup ./airspy_stats -i 300 >> airspy.log 2>&1 &` | Long-term log, every 5 minutes, that keeps running after you log out (`-n 288` stops it after a day; `pkill -x airspy_stats` stops it early and writes totals). On a Mac, put `caffeinate -i` after `nohup` so it doesn't sleep. |
+| `./airspy_stats -i 10 -Q -j stats.json` | Also write the counters to a JSON file after every poll (`-j`), without a line per interval (`-Q`). This is what the service below runs. |
 | `./airspy_stats -c 1` / `-c auto` | Set the ADC current (CRS 0-4), or return it to automatic. |
 | `./airspy_stats -T m4-hang` | Crash the Airspy on purpose to test the watchdog. Spare units only. |
 
@@ -129,6 +130,30 @@ The counters are counts of **blocks**: 8192 samples unpacked, 4096 packed.
 Every ADC start converts a few samples before the ADC has fully woken up;
 patch 0007 leaves the first block after each start out of the range,
 descriptor and `hot` counters, so they read 0 on a healthy device.
+
+### Run it as a service, and see it in fa-funnel
+
+`tools/airspy-stats.service` runs airspy_stats in the background, polling
+every 10 seconds and keeping the counters in `/run/airspy-stats/stats.json`.
+[fa-funnel](https://github.com/cnuwer/fa-funnel) 1.0.28 and later reads
+that file and shows an Airspy health table and status chip on its page,
+for the comparison site too when it has the same setup. On a Linux
+station, in `tools/`:
+
+    cc -O2 -Wall -o airspy_stats airspy_stats.c $(pkg-config --cflags --libs libusb-1.0)
+    sudo install -m 755 airspy_stats /usr/local/bin/airspy_stats
+    sudo install -m 644 airspy-stats.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now airspy-stats
+
+`systemctl status airspy-stats` should show it running, and
+`/run/airspy-stats/stats.json` should appear within 10 seconds. The JSON
+file (format 1) holds, per Airspy: its serial, sample rate, packing,
+uptime and watchdog state; `device`, the counters since the Airspy
+started; `interval`, the changes over the last poll; and `polled`, the
+totals since airspy_stats started, carried across device resets. Each poll
+is one small USB control request, which the firmware answers in
+microseconds while streaming carries on.
 
 ### Known behaviour
 
@@ -271,7 +296,8 @@ before them, so pick a prefix of the series.
 
 `tools/`:
 
-- `airspy_stats.c`: reader tool (Linux or macOS); `-c` sets the ADC current, `-T` tests the watchdog
+- `airspy_stats.c`: reader tool (Linux or macOS); `-c` sets the ADC current, `-T` tests the watchdog, `-j` writes the counters to a JSON file
+- `airspy-stats.service`: systemd unit that runs airspy_stats in the background for fa-funnel's Airspy health card
 - `airspy_stall.c`: streams and pauses the host on purpose, to measure how long a stall the firmware rides out
 - `adc_headroom.py`: measures how close a raw capture gets to ADC full scale
 - `crs_ab.sh` and `adc_compare.py`: A/B test of the ADC current settings (section 6)

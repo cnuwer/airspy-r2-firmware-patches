@@ -1,5 +1,14 @@
 # Changelog
 
+## Tools (2026-12-12)
+
+- `airspy_stats -j FILE` writes the counters to a JSON file after every
+  poll (format 1: device, interval and polled counters, sample rate,
+  uptime and watchdog state), and `-Q` drops the per-interval lines.
+- `tools/airspy-stats.service` runs it in the background, keeping
+  `/run/airspy-stats/stats.json` for fa-funnel's Airspy health card
+  (fa-funnel 1.0.28 and later).
+
 ## Documentation (2026-12-12)
 
 - README and release notes: a Known behaviour section for the counts a

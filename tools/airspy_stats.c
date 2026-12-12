@@ -9,6 +9,10 @@
  * It never claims the USB interface, so it can run alongside airspy_adsb,
  * SDR++ or anything else that is streaming from the same device.
  *
+ * With -j it also writes the counters to a JSON file after every poll, for
+ * other programs to show (fa-funnel's Airspy health card reads it); -Q drops
+ * the per-interval lines, for running it as a service.
+ *
  * Build:  gcc -O2 -Wall -o airspy_stats airspy_stats.c $(pkg-config --cflags --libs libusb-1.0)
  *
  * This program is free software; you can redistribute it and/or modify
@@ -112,6 +116,10 @@ typedef struct
   double first_time;
   double prev_time;
   double lost_time;  /* when the device went away */
+  int online;        /* answering on USB right now */
+  int have_interval; /* before..prev is a complete interval, for the JSON file */
+  stats_t before;    /* read before prev */
+  double before_time;
 } device_t;
 
 static libusb_context *usb_ctx = NULL;
@@ -475,6 +483,143 @@ static libusb_device_handle *open_by_serial(const char *serial)
   return found;
 }
 
+/* ---------- JSON output (-j) ----------
+   Format 1. Written to PATH.tmp and renamed over PATH, so a reader never sees
+   half a file. "device" holds the counters since the Airspy started, "interval"
+   the changes over the last poll (null until there is one), and "polled" the
+   totals since airspy_stats started, carried across device resets. */
+static void json_counters(FILE *f, const char *name, const stats_t *a, const stats_t *b)
+{
+  fprintf(f, "\"%s\":{\"stream_starts\":%u,\"dma_blocks\":%u,\"sent\":%u,\"skipped\":%u,"
+          "\"late\":%u,\"overrun\":%u,", name,
+          b->stream_starts - a->stream_starts, b->dma_blocks - a->dma_blocks,
+          b->sent_blocks - a->sent_blocks, b->skipped_blocks - a->skipped_blocks,
+          b->late_blocks - a->late_blocks, b->overrun_blocks - a->overrun_blocks);
+  if(b->version >= 2)
+    fprintf(f, "\"hot\":%u,", b->adc_hot_blocks - a->adc_hot_blocks);
+  else
+    fprintf(f, "\"hot\":null,");
+  fprintf(f, "\"clip_hi\":%u,\"clip_lo\":%u,\"fifo\":%u,\"dma_errors\":%u,\"dscr_errors\":%u,"
+          "\"m4_slow\":%u",
+          b->adc_over_range - a->adc_over_range, b->adc_under_range - a->adc_under_range,
+          b->adc_fifo_overflow - a->adc_fifo_overflow, b->dma_error - a->dma_error,
+          b->adc_dscr_error - a->adc_dscr_error, b->m4_slow_blocks - a->m4_slow_blocks);
+}
+
+static void json_device(FILE *f, const device_t *d, double now)
+{
+  static const stats_t zero;
+  const stats_t *s = &d->prev;
+  totals_t t = d->carried;
+  int i;
+
+  totals_add(&t, &d->first, &d->prev);
+
+  fprintf(f, "{\"serial\":\"");
+  for(i = 0; d->serial[i]; i++)          /* serials are hex digits; escape anything else */
+    if(d->serial[i] == '"' || d->serial[i] == '\\' || (unsigned char)d->serial[i] < 0x20)
+      fputc('_', f);
+    else
+      fputc(d->serial[i], f);
+  fprintf(f, "\",\"online\":%s,", d->online ? "true" : "false");
+  if(d->online)
+    fprintf(f, "\"offline_s\":null,");
+  else
+    fprintf(f, "\"offline_s\":%.0f,", now - d->lost_time);
+  fprintf(f, "\"stats_version\":%u,\"streaming\":%s,\"packed\":%s,", s->version,
+          (s->flags & FLAG_STREAMING) ? "true" : "false", (s->flags & FLAG_PACKING) ? "true" : "false");
+  if(s->has_v3)
+  {
+    fprintf(f, "\"rate_hz\":%u,", s->adc_rate_hz);
+    if((s->adc_crs_active & 0xFF) != ADC_CRS_NONE)
+      fprintf(f, "\"crs\":%u,\"crs_forced\":%s,", (unsigned)(s->adc_crs_active & 0xFF),
+              (s->adc_crs_active & ADC_CRS_FORCED) ? "true" : "false");
+    else
+      fprintf(f, "\"crs\":null,\"crs_forced\":false,");
+  }
+  else
+    fprintf(f, "\"rate_hz\":null,\"crs\":null,\"crs_forced\":false,");
+  if(s->has_v4)
+    fprintf(f, "\"uptime_s\":%u,\"watchdog\":{\"enabled\":%s,\"guard\":%s,"
+            "\"last_start_was_watchdog_reset\":%s,\"resets\":%u,\"faults\":%u,"
+            "\"fault_core\":%s,\"fault_pc\":\"0x%08x\",\"prev_uptime_s\":%u},",
+            s->uptime_s, (s->wdt_flags & WDT_ENABLED) ? "true" : "false",
+            (s->wdt_flags & WDT_GUARD) ? "true" : "false",
+            (s->wdt_flags & WDT_LAST_RESET) ? "true" : "false", s->wdt_resets, s->faults,
+            !s->faults ? "null" : (s->wdt_flags & WDT_FAULT_M0) ? "\"M0\"" : "\"M4\"",
+            s->fault_pc, s->prev_uptime_s);
+  else
+    fprintf(f, "\"uptime_s\":null,\"watchdog\":null,");
+
+  json_counters(f, "device", &zero, s);
+  fprintf(f, "},");
+
+  if(d->have_interval)
+  {
+    double dt = d->prev_time - d->before_time;
+    uint32_t dma = s->dma_blocks - d->before.dma_blocks;
+
+    fprintf(f, "\"interval\":{\"seconds\":%.1f,\"msps\":%.3f,", dt,
+            dt > 0 ? dma * samples_per_dma_block(s) / dt / 1e6 : 0.0);
+    json_counters(f, "counts", &d->before, s);
+    fprintf(f, "}},");
+  }
+  else
+    fprintf(f, "\"interval\":null,");
+
+  fprintf(f, "\"polled\":{\"seconds\":%.0f,\"device_resets\":%d,\"stream_starts\":%llu,"
+          "\"dma_blocks\":%llu,\"sent\":%llu,\"skipped\":%llu,\"late\":%llu,\"overrun\":%llu,"
+          "\"hot\":%llu,\"clip_hi\":%llu,\"clip_lo\":%llu,\"fifo\":%llu,\"dma_errors\":%llu,"
+          "\"dscr_errors\":%llu}}",
+          d->prev_time - d->first_time, d->resets_seen, (unsigned long long)t.starts,
+          (unsigned long long)t.dma, (unsigned long long)t.sent, (unsigned long long)t.skipped,
+          (unsigned long long)t.late, (unsigned long long)t.overrun, (unsigned long long)t.hot,
+          (unsigned long long)t.over, (unsigned long long)t.under, (unsigned long long)t.fifo,
+          (unsigned long long)t.dmaerr, (unsigned long long)t.dscr);
+}
+
+static void write_json(const char *path, const device_t *devs, int n_dev, double interval)
+{
+  static int warned = 0;
+  char tmp[1024];
+  struct timespec wall;
+  FILE *f;
+  int i, first = 1;
+
+  if(snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+    return;
+  f = fopen(tmp, "w");
+  if(!f)
+  {
+    if(!warned)
+      fprintf(stderr, "cannot write %s: %s (no JSON file until it can)\n", tmp, strerror(errno));
+    warned = 1;
+    return;
+  }
+  clock_gettime(CLOCK_REALTIME, &wall);
+  fprintf(f, "{\"format\":1,\"tool\":\"airspy_stats\",\"time\":%.1f,\"interval_s\":%.1f,"
+          "\"devices\":[", (double)wall.tv_sec + wall.tv_nsec / 1e9, interval);
+  for(i = 0; i < n_dev; i++)
+  {
+    if(!devs[i].ok)
+      continue;
+    if(!first)
+      fputc(',', f);
+    first = 0;
+    json_device(f, &devs[i], now_seconds());
+  }
+  fprintf(f, "]}\n");
+  if(fclose(f) != 0 || rename(tmp, path) != 0)
+  {
+    if(!warned)
+      fprintf(stderr, "cannot write %s: %s\n", path, strerror(errno));
+    warned = 1;
+    remove(tmp);
+    return;
+  }
+  warned = 0;
+}
+
 static void sleep_seconds(double seconds)
 {
   struct timespec ts;
@@ -488,10 +633,13 @@ static void sleep_seconds(double seconds)
 
 static void usage(const char *prog)
 {
-  printf("Usage: %s [-s serial] [-i seconds] [-n count] [-r] [-c 0..4|auto] [-T test [-q]]\n"
+  printf("Usage: %s [-s serial] [-i seconds] [-n count] [-j file [-Q]] [-r] [-c 0..4|auto] [-T test [-q]]\n"
          "  -s serial   only this device (full serial or its last digits)\n"
          "  -i seconds  polling interval (default 5)\n"
          "  -n count    stop after this many intervals (default: until Ctrl-C)\n"
+         "  -j file     also write the counters to this JSON file after every poll\n"
+         "              (for fa-funnel's Airspy health card)\n"
+         "  -Q          don't print a line per interval (with -j, for a service)\n"
          "  -r          print raw counters once (key=value) and exit\n"
          "  -c value    set the ADC bias current (CRS 0..4, or auto) and exit;\n"
          "              it applies when streaming next starts (needs patch 0003)\n"
@@ -707,13 +855,14 @@ int main(int argc, char **argv)
   double interval = 5.0;
   long count = 0, done = 0;
   int raw = 0, opt, i, r, n_dev = 0, n_ok;
-  int set_crs = 0, quick = 0;
+  int set_crs = 0, quick = 0, quiet = 0;
+  const char *json_path = NULL;
   unsigned crs_value = ADC_CRS_AUTO, test = 0;
   libusb_device **list = NULL;
   ssize_t n_list;
   device_t devs[MAX_DEVICES];
 
-  while((opt = getopt(argc, argv, "s:i:n:rc:T:qh")) != -1)
+  while((opt = getopt(argc, argv, "s:i:n:rc:T:qhj:Q")) != -1)
   {
     switch(opt)
     {
@@ -722,6 +871,8 @@ int main(int argc, char **argv)
       case 'n': count = atol(optarg); break;
       case 'r': raw = 1; break;
       case 'q': quick = 1; break;
+      case 'j': json_path = optarg; break;
+      case 'Q': quiet = 1; break;
       case 'c':
         set_crs = 1;
         if(strcmp(optarg, "auto") == 0)
@@ -868,6 +1019,7 @@ int main(int argc, char **argv)
     print_health(&devs[i], &s);
 
     devs[i].ok = 1;
+    devs[i].online = 1;
     devs[i].first = devs[i].prev = s;
     devs[i].first_time = devs[i].prev_time = now_seconds();
     n_ok++;
@@ -883,7 +1035,10 @@ int main(int argc, char **argv)
 
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);
-  print_header();
+  if(!quiet)
+    print_header();
+  if(json_path)
+    write_json(json_path, devs, n_dev, interval);
 
   while(!stop_requested && (count == 0 || done < count))
   {
@@ -916,6 +1071,8 @@ int main(int argc, char **argv)
           continue;
         }
         t = now_seconds();
+        devs[i].online = 1;
+        devs[i].have_interval = 0;     /* the gap is not an interval */
         /* Did it reset? Then uptime (version 4) or the counters start over */
         if(s.has_v4 ? (s.uptime_s < devs[i].prev.uptime_s)
                     : (s.stream_starts < devs[i].prev.stream_starts ||
@@ -948,16 +1105,23 @@ int main(int argc, char **argv)
           libusb_close(devs[i].handle);
           devs[i].handle = NULL;
           devs[i].lost_time = t;
+          devs[i].online = 0;
         }
         else
           fprintf(stderr, "%s: stats request failed: %s\n", devs[i].serial, libusb_error_name(r));
         continue;
       }
 
-      print_interval(&devs[i], &s, t);
+      if(!quiet)
+        print_interval(&devs[i], &s, t);
+      devs[i].before = devs[i].prev;
+      devs[i].before_time = devs[i].prev_time;
+      devs[i].have_interval = 1;
       devs[i].prev = s;
       devs[i].prev_time = t;
     }
+    if(json_path)
+      write_json(json_path, devs, n_dev, interval);
     fflush(stdout);
   }
 

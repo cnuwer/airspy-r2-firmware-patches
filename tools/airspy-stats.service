@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Runs airspy_stats as a service: polls the custom firmware's counters every
+# 10 seconds and keeps them in /run/airspy-stats/stats.json, where fa-funnel's
+# Airspy health card (or anything else) can read them.
+#
+# Install:
+#   sudo install -m 755 airspy_stats /usr/local/bin/airspy_stats
+#   sudo install -m 644 airspy-stats.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now airspy-stats
+
+[Unit]
+Description=Airspy firmware health counters (airspy_stats)
+Documentation=https://github.com/cnuwer/airspy-r2-firmware-patches
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/airspy_stats -i 10 -Q -j /run/airspy-stats/stats.json
+RuntimeDirectory=airspy-stats
+RuntimeDirectoryMode=0755
+UMask=0022
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
