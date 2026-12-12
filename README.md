@@ -14,7 +14,7 @@ If the firmware ever hangs, the receiver stays plugged in but goes silent.
 And it can only hold about half a millisecond of samples if the computer
 is briefly slow to collect them.
 
-These twelve patches to Airspy's firmware ([airspyone_firmware], commit
+These thirteen patches to Airspy's firmware ([airspyone_firmware], commit
 `cf1a374`) add seven improvements. Your existing software (airspy_adsb,
 airspy_rx, SDR++, dump1090 and so on) needs no changes: the Airspy looks
 and streams the same. The new features are reached through a few extra USB
@@ -45,7 +45,7 @@ in this README, and two in service on Linux ADS-B stations (airspy_adsb,
 packed). The first ran alongside an identical station left on stock
 firmware: it sent 348 million blocks without losing one, and decoded as
 well as before. Both run 0001-0007 at 20 MSPS; one also ran for 10 hours at 24 MSPS.
-0008 to 0012 were tested on the spare
+0008 to 0013 were tested on the spare
 (see [What was and wasn't verified](#what-was-and-wasnt-verified)). The
 tools run on Linux (including Raspberry Pi) and macOS.
 
@@ -324,6 +324,7 @@ works, followed by a log of what was verified.
 - `0010-Start-sending-once-the-tuner-is-set-up.patch`: sending starts once the tuner is set up; blocks made during the setup counted in `skipped_at_start`, and their ADC flags left out; stats version 7 (section 12)
 - `0011-Measure-the-main-core-s-load.patch`: the main core's load and its slowest block move, stats version 8 (section 13)
 - `0012-Add-an-RF-level-meter.patch`: RF level meter (noise level, busiest 1%, DC offset) from a slice of every block, stats version 9 (section 14)
+- `0013-Make-the-USB-core-s-request-table-fixed.patch`: the USB core's table of USB requests becomes a constant instead of being filled in at start-up, freeing 132 bytes for later changes there; nothing else changes
 
 Each patch's commit message explains the change and lists what was
 measured on hardware. To build a subset, pass the patches you want:
@@ -442,8 +443,8 @@ directory, so it doesn't need sudo.)
 
 **If the build (manual or script) stops with "region `ram_ahb2' overflowed" (or "will not fit
 in region")**: the USB core (M0) runs from a fixed 16 KiB RAM area, and
-its code and data must fit in 12,288 bytes of it. With all twelve patches
-it uses 12,252 (measured), leaving 36. If a later change doesn't fit, the link
+its code and data must fit in 12,288 bytes of it. With all thirteen patches
+it uses 12,120 (measured), leaving 168. If a later change doesn't fit, the link
 fails and nothing gets flashed.
 
 ## 3. Flash
@@ -455,9 +456,9 @@ Unplug and replug the Airspy, then check:
     airspy_info
 
 The firmware version comes from `git describe` at build time. A build of
-unpatched `cf1a374` reads `v1.0.0-rc10-6-8-gcf1a374`; a build of all twelve
+unpatched `cf1a374` reads `v1.0.0-rc10-6-8-gcf1a374`; a build of all thirteen
 patches reads
-`v1.0.0-rc10-6-20-g` plus a commit hash that differs from build to build,
+`v1.0.0-rc10-6-21-g` plus a commit hash that differs from build to build,
 followed by the date of the last patch. `./airspy_stats -r` showing
 `version=9` is the surer check.
 
@@ -1297,6 +1298,14 @@ antenna disconnected the two should agree within a few tenths of a dB:
   RMS of -49.8 at gain 19, -55.4 against -55.6 at gain 10; DC +8.3 codes
   against +8.4 and +8.3. At 24 MSPS the DC read +15.0, matching the +15.1
   measured for 0003 at that bias current.
+- Patch 0013: in the compiled table, all 31 request numbers point to the
+  same handlers as before. Built with the documented toolchain: the USB
+  core's code and initialised data shrink by 132 bytes, to 12,120 of
+  12,288 (168 free). On the spare: `airspy_info` and `airspy_stats` read
+  everything as before, a 20 MSPS packed capture streamed normally, the
+  0008 `dma-stop` test passed, and flashing the same image again through
+  the patched firmware's own erase and write requests read back byte for
+  byte.
 
 ### Measuring headroom directly: adc_headroom.py
 

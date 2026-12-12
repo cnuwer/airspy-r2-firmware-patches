@@ -1,6 +1,6 @@
 # Changelog
 
-## Patches 0008 to 0012 (2026-12-12)
+## Patches 0008 to 0013 (2026-12-12)
 
 - The firmware restarts a stalled ADC and DMA in place: about every
   0.12 s while streaming, the main core checks that a new block has
@@ -42,6 +42,10 @@
   in 1 dB steps and the DC offset. `airspy_stats` shows the noise level,
   a floor, the busiest 1% and the DC offset per interval (`rf`), in the
   totals and in the JSON file. It matched `adc_headroom.py` within 0.2 dB.
+- The USB core's table of USB requests is a constant instead of being
+  filled in at start-up (0013). Nothing changes in how the Airspy
+  behaves; the USB core gets 132 bytes more room for later changes (168
+  of 12,288 free, against 36).
 - fa-funnel 1.0.31 adds a Stall restarts column to its Airspy health card.
 
 ## Tools (2026-12-12)

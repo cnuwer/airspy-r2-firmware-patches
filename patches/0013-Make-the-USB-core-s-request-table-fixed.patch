@@ -1,0 +1,147 @@
+From 217ec3262417287959489c76cea34892b276d139 Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Sat, 12 Dec 2026 14:12:51 -0500
+Subject: [PATCH] Make the USB core's request table fixed
+
+The USB core looked up vendor requests in a table that
+airspy_usb_req_init filled in at start-up, one assignment per request.
+Every request number from 0 to AIRSPY_CMD_MAX has an entry, so the
+table can be a constant with the same contents. The assignments go
+(about 256 bytes) and the table's 124 bytes move from the USB core's
+variables into its code, so code and initialised data shrink by 132
+bytes: 168 of the 12,288 are now free, against 36 before, room for
+later changes there. The variables, which have their own 4 KiB area,
+shrink by 124 bytes.
+
+Nothing else changes. Requests are handled exactly as before, including
+request 0, which the original source marks "TODO remove" and which
+resets the device; no Airspy tool sends it.
+
+Checked before hardware: in the compiled table, all 31 request numbers
+point to the same handlers as the assignments they replace.
+
+Measured on an Airspy R2 (spare, macOS host), built with the documented
+toolchain: USB core text 11,420 plus data 700, 12,120 of 12,288.
+airspy_info read the board ID, version string, part ID, serial number
+and sample rates; airspy_stats read stats version 9; a 20 MSPS packed
+capture streamed normally, and the 0008 dma-stop test passed (restart
+0.15 s after the trigger, blocks again 0.007 s later, slowest block
+move 164 us of 205). Flashing the same image again through this
+firmware's own erase and write requests wrote 25,808 bytes, and reading
+them back matched byte for byte.
+---
+ airspy_m0/airspy_usb_req.c | 91 +++++++++++++++++---------------------
+ 1 file changed, 40 insertions(+), 51 deletions(-)
+
+diff --git a/airspy_m0/airspy_usb_req.c b/airspy_m0/airspy_usb_req.c
+index 83c47c1..7643890 100644
+--- a/airspy_m0/airspy_usb_req.c
++++ b/airspy_m0/airspy_usb_req.c
+@@ -958,8 +958,46 @@ usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
+   return USB_REQUEST_STATUS_OK;
+ }
+ 
+-/* ID 1 to X corresponds to user endpoint->setup.request */
+-usb_request_handler_fn vendor_request_handler[AIRSPY_CMD_MAX+1];
++/* Vendor requests by number (endpoint->setup.request), 0 to AIRSPY_CMD_MAX.
++ * A fixed table: filling it in at start-up, one assignment per request,
++ * cost 132 more bytes of the 12,288 the USB core has for code and
++ * initialised data. Requests without an entry are stalled. */
++static const usb_request_handler_fn vendor_request_handler[AIRSPY_CMD_MAX+1] =
++{
++  /* From the original source, marked "TODO remove": test => INVALID => RESET */
++  [AIRSPY_INVALID]                    = usb_vendor_request_reset,
++  [AIRSPY_RECEIVER_MODE]              = usb_vendor_request_set_receiver_mode,
++  [AIRSPY_SI5351C_WRITE]              = usb_vendor_request_write_si5351c,
++  [AIRSPY_SI5351C_READ]               = usb_vendor_request_read_si5351c,
++  [AIRSPY_R820T_WRITE]                = usb_vendor_request_write_r820t,
++  [AIRSPY_R820T_READ]                 = usb_vendor_request_read_r820t,
++  [AIRSPY_SPIFLASH_ERASE]             = usb_vendor_request_erase_spiflash,
++  [AIRSPY_SPIFLASH_WRITE]             = usb_vendor_request_write_spiflash,
++  [AIRSPY_SPIFLASH_READ]              = usb_vendor_request_read_spiflash,
++  [AIRSPY_BOARD_ID_READ]              = usb_vendor_request_read_board_id,
++  [AIRSPY_VERSION_STRING_READ]        = usb_vendor_request_read_version_string,
++  [AIRSPY_BOARD_PARTID_SERIALNO_READ] = usb_vendor_request_read_partid_serialno,
++  [AIRSPY_SET_SAMPLERATE]             = usb_vendor_request_set_samplerate,
++  [AIRSPY_SET_FREQ]                   = usb_vendor_request_set_freq,
++  [AIRSPY_SET_LNA_GAIN]               = usb_vendor_request_set_lna_gain,
++  [AIRSPY_SET_MIXER_GAIN]             = usb_vendor_request_set_mixer_gain,
++  [AIRSPY_SET_VGA_GAIN]               = usb_vendor_request_set_vga_gain,
++  [AIRSPY_SET_LNA_AGC]                = usb_vendor_request_set_lna_agc,
++  [AIRSPY_SET_MIXER_AGC]              = usb_vendor_request_set_mixer_agc,
++  [AIRSPY_MS_VENDOR_CMD]              = usb_vendor_request_ms_vendor_command,
++  [AIRSPY_SET_RF_BIAS_CMD]            = usb_vendor_request_set_rf_bias_command,
++  [AIRSPY_GPIO_WRITE]                 = usb_vendor_request_write_gpio_command,
++  [AIRSPY_GPIO_READ]                  = usb_vendor_request_read_gpio_command,
++  [AIRSPY_GPIODIR_WRITE]              = usb_vendor_request_gpiodir_write_command,
++  [AIRSPY_GPIODIR_READ]               = usb_vendor_request_gpiodir_read_command,
++  [AIRSPY_GET_SAMPLERATES]            = usb_vendor_request_get_samplerates_command,
++  [AIRSPY_SET_PACKING]                = usb_vendor_request_set_packing_command,
++  [AIRSPY_SPIFLASH_ERASE_SECTOR]      = usb_vendor_request_erase_sector_spiflash,
++  [AIRSPY_GET_STATS]                  = usb_vendor_request_get_stats,
++  [AIRSPY_SET_ADC_CRS]                = usb_vendor_request_set_adc_crs,
++  [AIRSPY_TEST_CRASH]                 = usb_vendor_request_test_crash,
++};
++
+ 
+ void airspy_usb_req_init(void)
+ {
+@@ -968,55 +1006,6 @@ void airspy_usb_req_init(void)
+ 
+   /* Init default value to 100.0MHz */
+   set_freq_params.freq_hz = 100000000;
+-
+-  /* TODO remove this code, for test => INVALID => RESET */
+-  vendor_request_handler[AIRSPY_INVALID] = usb_vendor_request_reset;
+-
+-  vendor_request_handler[AIRSPY_RECEIVER_MODE] = usb_vendor_request_set_receiver_mode;
+-
+-  vendor_request_handler[AIRSPY_SI5351C_WRITE] = usb_vendor_request_write_si5351c;
+-  vendor_request_handler[AIRSPY_SI5351C_READ] = usb_vendor_request_read_si5351c;
+-
+-  vendor_request_handler[AIRSPY_R820T_WRITE] = usb_vendor_request_write_r820t;
+-  vendor_request_handler[AIRSPY_R820T_READ] = usb_vendor_request_read_r820t;
+-
+-  vendor_request_handler[AIRSPY_SPIFLASH_ERASE] = usb_vendor_request_erase_spiflash;
+-  vendor_request_handler[AIRSPY_SPIFLASH_WRITE] = usb_vendor_request_write_spiflash;
+-  vendor_request_handler[AIRSPY_SPIFLASH_READ] = usb_vendor_request_read_spiflash;
+-
+-  vendor_request_handler[AIRSPY_BOARD_ID_READ] = usb_vendor_request_read_board_id;
+-  vendor_request_handler[AIRSPY_VERSION_STRING_READ] = usb_vendor_request_read_version_string;
+-  vendor_request_handler[AIRSPY_BOARD_PARTID_SERIALNO_READ] = usb_vendor_request_read_partid_serialno;
+-
+-  vendor_request_handler[AIRSPY_SET_SAMPLERATE] = usb_vendor_request_set_samplerate;
+-
+-  vendor_request_handler[AIRSPY_SET_FREQ] = usb_vendor_request_set_freq;
+-
+-  vendor_request_handler[AIRSPY_SET_LNA_GAIN] = usb_vendor_request_set_lna_gain;
+-  vendor_request_handler[AIRSPY_SET_MIXER_GAIN] = usb_vendor_request_set_mixer_gain;
+-  vendor_request_handler[AIRSPY_SET_VGA_GAIN] = usb_vendor_request_set_vga_gain;
+-
+-  vendor_request_handler[AIRSPY_SET_LNA_AGC] = usb_vendor_request_set_lna_agc;
+-  vendor_request_handler[AIRSPY_SET_MIXER_AGC] = usb_vendor_request_set_mixer_agc;
+-  
+-  vendor_request_handler[AIRSPY_MS_VENDOR_CMD] = usb_vendor_request_ms_vendor_command;
+-
+-  vendor_request_handler[AIRSPY_SET_RF_BIAS_CMD] = usb_vendor_request_set_rf_bias_command;
+-
+-  vendor_request_handler[AIRSPY_GPIO_WRITE] = usb_vendor_request_write_gpio_command;
+-  vendor_request_handler[AIRSPY_GPIO_READ] = usb_vendor_request_read_gpio_command;
+-
+-  vendor_request_handler[AIRSPY_GPIODIR_WRITE] = usb_vendor_request_gpiodir_write_command;
+-  vendor_request_handler[AIRSPY_GPIODIR_READ] = usb_vendor_request_gpiodir_read_command;
+-
+-  vendor_request_handler[AIRSPY_GET_SAMPLERATES] = usb_vendor_request_get_samplerates_command;
+-  vendor_request_handler[AIRSPY_SET_PACKING] = usb_vendor_request_set_packing_command;
+-
+-  vendor_request_handler[AIRSPY_SPIFLASH_ERASE_SECTOR] = usb_vendor_request_erase_sector_spiflash;
+-
+-  vendor_request_handler[AIRSPY_GET_STATS] = usb_vendor_request_get_stats;
+-  vendor_request_handler[AIRSPY_SET_ADC_CRS] = usb_vendor_request_set_adc_crs;
+-  vendor_request_handler[AIRSPY_TEST_CRASH] = usb_vendor_request_test_crash;
+ }
+ 
+ usb_request_status_t usb_vendor_request(usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
+-- 
+2.43.0
+
