@@ -41,11 +41,12 @@
 #define AIRSPY_SET_ADC_CRS   29
 #define AIRSPY_TEST_CRASH    30
 #define AIRSPY_TEST_CRASH_KEY 0xC0DE
-#define AIRSPY_STATS_VERSION 4   /* newest version this tool knows; 1 to 3 are also accepted */
+#define AIRSPY_STATS_VERSION 5   /* newest version this tool knows (newer ones only add fields) */
 #define STATS_SIZE           64  /* versions 1 and 2 */
 #define STATS_SIZE_V3        80  /* version 3 */
 #define STATS_SIZE_V4        104 /* version 4 */
-#define STATS_SIZE_MAX       STATS_SIZE_V4
+#define STATS_SIZE_V5        124 /* version 5 */
+#define STATS_SIZE_MAX       STATS_SIZE_V5
 #define ADC_CRS_MAX          4
 #define ADC_CRS_AUTO         0xFF
 #define ADC_CRS_NONE         0xFF
@@ -57,6 +58,8 @@
 #define WDT_M0_SEEN          (1u << 3)
 #define WDT_FAULT_M0         (1u << 4)
 #define WDT_FAULT_M4         (1u << 5)
+#define WDT_STALL            (1u << 6)   /* the watchdog reset was for a stream that would not restart */
+#define STALL_RESTARTS_MAX   3           /* restarts in a row before the firmware lets the watchdog reset */
 #define WDT_QUICK_S          60   /* resets sooner than this after boot count toward the guard */
 #define WDT_TIMEOUT_S        5
 #define MAX_DEVICES          8
@@ -99,12 +102,15 @@ typedef struct
   uint32_t fault_pc;
   uint32_t prev_uptime_s;
   uint32_t m4_slow_blocks;   /* patch 0005 (reserved, 0, before) */
+  /* version 5 and later (has_v5 set) */
+  int has_v5;
+  uint32_t stream_restarts;  /* ADC and DMA restarted in place after a stall (patch 0008) */
 } stats_t;
 
 /* Counter totals carried across device resets while polling */
 typedef struct
 {
-  uint64_t sent, skipped, late, overrun, hot, dma, over, under, fifo, dmaerr, dscr, starts;
+  uint64_t sent, skipped, late, overrun, hot, dma, over, under, fifo, dmaerr, dscr, starts, stalls;
 } totals_t;
 
 typedef struct
@@ -186,6 +192,12 @@ static void decode_stats(const unsigned char *buf, int len, stats_t *s)
     s->fault_pc = rd32(buf + 92);
     s->prev_uptime_s = rd32(buf + 96);
     s->m4_slow_blocks = rd32(buf + 100);
+  }
+  /* Bytes 104 to 119 are the firmware's internal words, not counters */
+  if(s->version >= 5 && len >= STATS_SIZE_V5)
+  {
+    s->has_v5 = 1;
+    s->stream_restarts = rd32(buf + 120);
   }
 }
 
@@ -348,6 +360,8 @@ static void print_interval(device_t *d, const stats_t *s, double t)
 
   if(s->m4_slow_blocks != p->m4_slow_blocks)
     printf(" | m4-slow %u", s->m4_slow_blocks - p->m4_slow_blocks);
+  if(s->stream_restarts != p->stream_restarts)
+    printf(" | STALLED, restarted x%u", s->stream_restarts - p->stream_restarts);
   if(s->stream_starts != p->stream_starts)
     printf(" | restarted x%u", s->stream_starts - p->stream_starts);
   if(s->adc_dscr_error != p->adc_dscr_error)
@@ -370,6 +384,7 @@ static void totals_add(totals_t *t, const stats_t *a, const stats_t *b)
   t->dmaerr += b->dma_error - a->dma_error;
   t->dscr += b->adc_dscr_error - a->adc_dscr_error;
   t->starts += b->stream_starts - a->stream_starts;
+  t->stalls += b->stream_restarts - a->stream_restarts;
 }
 
 static void print_totals(device_t *d)
@@ -387,6 +402,8 @@ static void print_totals(device_t *d)
   printf("clip hi %llu lo %llu, fifo %llu, dma %llu, dscr-err %llu, restarts %llu",
          (unsigned long long)t.over, (unsigned long long)t.under, (unsigned long long)t.fifo,
          (unsigned long long)t.dmaerr, (unsigned long long)t.dscr, (unsigned long long)t.starts);
+  if(d->prev.has_v5)
+    printf(", stall restarts %llu", (unsigned long long)t.stalls);
   if(d->resets_seen)
     printf(", device resets %d", d->resets_seen);
   printf("\n");
@@ -418,13 +435,17 @@ static void print_health(const device_t *d, const stats_t *s)
          (s->wdt_flags & WDT_ENABLED) ? "on" :
          (s->wdt_flags & WDT_GUARD) ? "OFF (3 quick resets in a row; replug to re-arm)" : "off");
   if(s->wdt_flags & WDT_LAST_RESET)
-    printf(", last start was a WATCHDOG RESET (previous run lasted %s)",
-           duration_text(s->prev_uptime_s, prev, sizeof(prev)));
+    printf(", last start was a WATCHDOG RESET (previous run lasted %s%s)",
+           duration_text(s->prev_uptime_s, prev, sizeof(prev)),
+           (s->wdt_flags & WDT_STALL) ? "; its stream had stalled and would not restart" : "");
   printf(", %u watchdog reset%s since it last started normally", s->wdt_resets,
          (s->wdt_resets == 1) ? "" : "s");
   if(s->faults)
     printf(", %u fault%s, last on the %s at 0x%08x", s->faults, (s->faults == 1) ? "" : "s",
            (s->wdt_flags & WDT_FAULT_M0) ? "M0 (USB) core" : "M4 core", s->fault_pc);
+  if(s->has_v5 && s->stream_restarts)
+    printf(", stream restarted after a stall %u time%s since it started", s->stream_restarts,
+           (s->stream_restarts == 1) ? "" : "s");
   printf("\n");
 }
 
@@ -453,6 +474,8 @@ static void print_raw(const device_t *d, const stats_t *s)
     printf("serial=%s uptime_s=%u wdt_flags=0x%x wdt_resets=%u faults=%u fault_pc=0x%08x "
            "prev_uptime_s=%u m4_slow_blocks=%u\n", d->serial, s->uptime_s, s->wdt_flags,
            s->wdt_resets, s->faults, s->fault_pc, s->prev_uptime_s, s->m4_slow_blocks);
+  if(s->has_v5)
+    printf("serial=%s stream_restarts=%u\n", d->serial, s->stream_restarts);
 }
 
 /* Open the Airspy whose serial is exactly this one; NULL if it is not there */
@@ -508,6 +531,10 @@ static void json_counters(FILE *f, const char *name, const stats_t *a, const sta
           b->adc_over_range - a->adc_over_range, b->adc_under_range - a->adc_under_range,
           b->adc_fifo_overflow - a->adc_fifo_overflow, b->dma_error - a->dma_error,
           b->adc_dscr_error - a->adc_dscr_error, b->m4_slow_blocks - a->m4_slow_blocks);
+  if(b->has_v5)
+    fprintf(f, ",\"stall_restarts\":%u", b->stream_restarts - a->stream_restarts);
+  else
+    fprintf(f, ",\"stall_restarts\":null");
 }
 
 static void json_device(FILE *f, const device_t *d, double now)
@@ -551,12 +578,13 @@ static void json_device(FILE *f, const device_t *d, double now)
   if(s->has_v4)
     fprintf(f, "\"uptime_s\":%u,\"watchdog\":{\"enabled\":%s,\"guard\":%s,"
             "\"last_start_was_watchdog_reset\":%s,\"resets\":%u,\"faults\":%u,"
-            "\"fault_core\":%s,\"fault_pc\":\"0x%08x\",\"prev_uptime_s\":%u},",
+            "\"fault_core\":%s,\"fault_pc\":\"0x%08x\",\"prev_uptime_s\":%u,"
+            "\"stall_reset\":%s},",
             s->uptime_s, (s->wdt_flags & WDT_ENABLED) ? "true" : "false",
             (s->wdt_flags & WDT_GUARD) ? "true" : "false",
             (s->wdt_flags & WDT_LAST_RESET) ? "true" : "false", s->wdt_resets, s->faults,
             !s->faults ? "null" : (s->wdt_flags & WDT_FAULT_M0) ? "\"M0\"" : "\"M4\"",
-            s->fault_pc, s->prev_uptime_s);
+            s->fault_pc, s->prev_uptime_s, (s->wdt_flags & WDT_STALL) ? "true" : "false");
   else
     fprintf(f, "\"uptime_s\":null,\"watchdog\":null,");
 
@@ -579,12 +607,16 @@ static void json_device(FILE *f, const device_t *d, double now)
   fprintf(f, "\"polled\":{\"seconds\":%.0f,\"device_resets\":%d,\"stream_starts\":%llu,"
           "\"dma_blocks\":%llu,\"sent\":%llu,\"skipped\":%llu,\"late\":%llu,\"overrun\":%llu,"
           "\"hot\":%llu,\"clip_hi\":%llu,\"clip_lo\":%llu,\"fifo\":%llu,\"dma_errors\":%llu,"
-          "\"dscr_errors\":%llu}}",
+          "\"dscr_errors\":%llu,",
           d->prev_time - d->first_time, d->resets_seen, (unsigned long long)t.starts,
           (unsigned long long)t.dma, (unsigned long long)t.sent, (unsigned long long)t.skipped,
           (unsigned long long)t.late, (unsigned long long)t.overrun, (unsigned long long)t.hot,
           (unsigned long long)t.over, (unsigned long long)t.under, (unsigned long long)t.fifo,
           (unsigned long long)t.dmaerr, (unsigned long long)t.dscr);
+  if(s->has_v5)
+    fprintf(f, "\"stall_restarts\":%llu}}", (unsigned long long)t.stalls);
+  else
+    fprintf(f, "\"stall_restarts\":null}}");
 }
 
 static void write_json(const char *path, const device_t *devs, int n_dev, double interval)
@@ -640,11 +672,15 @@ static void sleep_seconds(double seconds)
   }
 }
 
-/* Start counting on a device: first good read sets the baselines */
+/*
+  Start counting on a device: first good read sets the baselines. A newer
+  version than this tool knows is fine: versions only add fields at the end.
+*/
 static int stats_usable(const stats_t *s)
 {
-  return !(s->version < 1 || s->version > AIRSPY_STATS_VERSION || s->size < STATS_SIZE ||
-           (s->version >= 3 && !s->has_v3) || (s->version >= 4 && !s->has_v4));
+  return !(s->version < 1 || s->size < STATS_SIZE ||
+           (s->version >= 3 && !s->has_v3) || (s->version >= 4 && !s->has_v4) ||
+           (s->version >= 5 && !s->has_v5));
 }
 
 /*
@@ -705,6 +741,9 @@ static void usage(const char *prog)
          "              it applies when streaming next starts (needs patch 0003)\n"
          "  -T test     crash the device on purpose to test the watchdog (patch 0004):\n"
          "              m0-hang, m4-hang, m4-fault or m4-stall. The device resets.\n"
+         "              While streaming, stall the stream instead (patch 0008):\n"
+         "              dma-stop or adc-stop (the firmware restarts the stream), or\n"
+         "              stream-dead (it can't, so the watchdog resets the device).\n"
          "  -q          with -T: don't wait for %d s of uptime first (that wait keeps\n"
          "              back-to-back tests from tripping the boot-loop guard)\n",
          prog, WDT_QUICK_S);
@@ -752,8 +791,11 @@ static int do_set_crs(device_t *d, unsigned value)
   return 0;
 }
 
-static const char *const test_names[] = { NULL, "m0-hang", "m4-hang", "m4-fault", "m4-stall" };
-#define TEST_COUNT 4
+static const char *const test_names[] = { NULL, "m0-hang", "m4-hang", "m4-fault", "m4-stall",
+                                          "dma-stop", "adc-stop", "stream-dead" };
+#define TEST_COUNT       7
+#define TEST_DMA_STOP    5   /* first stalled-stream test */
+#define TEST_STREAM_DEAD 7
 
 /*
   Watchdog test: crash the device, wait for it to drop off USB and come back,
@@ -763,6 +805,7 @@ static int do_test(device_t *d, unsigned test, int quick)
 {
   stats_t before, after;
   double t0, t_gone = 0, t_back = 0, t_silent = 0;
+  uint32_t restarts = 0;   /* stall restarts seen while waiting for the reset */
   int r, ok = 1;
 
   r = read_stats(d->handle, &before);
@@ -775,6 +818,18 @@ static int do_test(device_t *d, unsigned test, int quick)
   {
     fprintf(stderr, "%s: firmware reports stats version %u: no watchdog "
             "(flash a build that includes patch 0004)\n", d->serial, before.version);
+    return 1;
+  }
+  if(test == TEST_STREAM_DEAD && !before.has_v5)
+  {
+    fprintf(stderr, "%s: firmware reports stats version %u: no stalled-stream recovery "
+            "(flash a build that includes patch 0008)\n", d->serial, before.version);
+    return 1;
+  }
+  if(test == TEST_STREAM_DEAD && !(before.flags & FLAG_STREAMING))
+  {
+    fprintf(stderr, "%s: not streaming. Start a capture first, for example:\n"
+            "  airspy_rx -r /dev/null -t 5 -a 20000000 -p 1\n", d->serial);
     return 1;
   }
   print_health(d, &before);
@@ -803,8 +858,13 @@ static int do_test(device_t *d, unsigned test, int quick)
     }
   }
 
-  printf("Triggering %s; the watchdog should reset the device about %d s later.\n",
-         test_names[test], WDT_TIMEOUT_S);
+  if(test == TEST_STREAM_DEAD)
+    printf("Triggering %s; the firmware should restart the stream %d times in about 1 s, "
+           "then the watchdog should reset the device about %d s later.\n",
+           test_names[test], STALL_RESTARTS_MAX, WDT_TIMEOUT_S);
+  else
+    printf("Triggering %s; the watchdog should reset the device about %d s later.\n",
+           test_names[test], WDT_TIMEOUT_S);
   fflush(stdout);
   t0 = now_seconds();
   r = libusb_control_transfer(d->handle,
@@ -827,6 +887,8 @@ static int do_test(device_t *d, unsigned test, int quick)
     r = read_stats(d->handle, &now_stats);
     if(r == 0)
     {
+      if(now_stats.has_v5 && now_stats.stream_restarts - before.stream_restarts > restarts)
+        restarts = now_stats.stream_restarts - before.stream_restarts;
       /* Still the same connection: only a reset if the device says so */
       if(now_stats.has_v4 && (now_stats.uptime_s < before.uptime_s ||
                               now_stats.wdt_resets != before.wdt_resets))
@@ -860,6 +922,9 @@ static int do_test(device_t *d, unsigned test, int quick)
   }
   if(t_silent > 0)
     printf("Stopped answering %.1f s after the trigger.\n", t_silent - t0);
+  if(test == TEST_STREAM_DEAD)
+    printf("The firmware restarted the stream %u time%s before the reset.\n", restarts,
+           (restarts == 1) ? "" : "s");
   printf("Reset seen %.1f s after the trigger.\n", t_gone - t0);
 
   while(!stop_requested && now_seconds() - t_gone < 20.0)
@@ -903,9 +968,170 @@ static int do_test(device_t *d, unsigned test, int quick)
       ok = 0;
     }
   }
+  if(test == TEST_STREAM_DEAD && ok)
+  {
+    if(!(after.wdt_flags & WDT_STALL))
+    {
+      printf("FAIL: the reset was not recorded as one for a stalled stream.\n");
+      ok = 0;
+    }
+    else if(restarts < STALL_RESTARTS_MAX)
+    {
+      printf("FAIL: the watchdog reset came after %u stream restart%s (expected at least %d).\n",
+             restarts, (restarts == 1) ? "" : "s", STALL_RESTARTS_MAX);
+      ok = 0;
+    }
+  }
   if(ok)
     printf("PASS: %s was caught by the watchdog%s.\n", test_names[test],
-           (test == 3) ? " and the fault was recorded" : "");
+           (test == 3) ? " and the fault was recorded" :
+           (test == TEST_STREAM_DEAD) ? " after the restarts failed, and the reason was recorded" : "");
+  if(test == TEST_STREAM_DEAD)
+    printf("The capture lost the device with the reset: stop it (Ctrl-C) before the next test.\n");
+  return ok ? 0 : 1;
+}
+
+/*
+  Stalled-stream test (patch 0008): stop the DMA or the ADC while streaming,
+  then check that the firmware restarts both in place, without a reset, and
+  that the stream carries on.
+*/
+static int do_stream_test(device_t *d, unsigned test)
+{
+  stats_t before, s, at_restart, after;
+  double t0, t1, t_restart = 0, t_flow = 0;
+  int r, ok = 1;
+
+  r = read_stats(d->handle, &before);
+  if(r != 0)
+  {
+    fprintf(stderr, "%s: stats request failed: %s\n", d->serial, libusb_error_name(r));
+    return 1;
+  }
+  if(!before.has_v5)
+  {
+    fprintf(stderr, "%s: firmware reports stats version %u: no stalled-stream recovery "
+            "(flash a build that includes patch 0008)\n", d->serial, before.version);
+    return 1;
+  }
+  if(!(before.flags & FLAG_STREAMING))
+  {
+    fprintf(stderr, "%s: not streaming. Start a capture first, for example:\n"
+            "  airspy_rx -r /dev/null -t 5 -a 20000000 -p 1\n", d->serial);
+    return 1;
+  }
+  sleep_seconds(0.3);
+  r = read_stats(d->handle, &s);
+  if(r != 0)
+  {
+    fprintf(stderr, "%s: stats request failed: %s\n", d->serial, libusb_error_name(r));
+    return 1;
+  }
+  if(s.dma_blocks == before.dma_blocks)
+  {
+    fprintf(stderr, "%s: streaming, but no DMA blocks in 0.3 s: already stalled?\n", d->serial);
+    return 1;
+  }
+  before = s;
+  print_health(d, &before);
+  printf("Triggering %s; the firmware should restart the stream within about 0.25 s, "
+         "without a reset.\n", test_names[test]);
+  fflush(stdout);
+
+  t0 = now_seconds();
+  r = libusb_control_transfer(d->handle,
+        LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_DEVICE,
+        AIRSPY_TEST_CRASH, AIRSPY_TEST_CRASH_KEY, (uint16_t)test, NULL, 0, USB_TIMEOUT_MS);
+  if(r < 0)
+  {
+    fprintf(stderr, "%s: test request failed: %s\n", d->serial, libusb_error_name(r));
+    return 1;
+  }
+
+  /* Poll quickly: when does the restart show, and do blocks flow again after it? */
+  memset(&at_restart, 0, sizeof(at_restart));
+  while(!stop_requested && now_seconds() - t0 < 5.0)
+  {
+    r = read_stats(d->handle, &s);
+    if(r != 0)
+    {
+      printf("FAIL: the device stopped answering (%s): it reset instead of restarting "
+             "the stream.\n", libusb_error_name(r));
+      return 1;
+    }
+    if(s.uptime_s < before.uptime_s || s.wdt_resets != before.wdt_resets)
+    {
+      printf("FAIL: the device reset instead of restarting the stream.\n");
+      return 1;
+    }
+    if(!(s.flags & FLAG_STREAMING))
+    {
+      printf("FAIL: streaming stopped during the test (did the capture end?).\n");
+      return 1;
+    }
+    if(!t_restart && s.stream_restarts != before.stream_restarts)
+    {
+      t_restart = now_seconds();
+      at_restart = s;
+    }
+    else if(t_restart && s.dma_blocks != at_restart.dma_blocks)
+    {
+      t_flow = now_seconds();
+      break;
+    }
+    sleep_seconds(0.005);
+  }
+  if(!t_restart)
+  {
+    printf("FAIL: no stream restart within 5 s.\n");
+    return 1;
+  }
+  if(!t_flow)
+  {
+    printf("FAIL: the stream restarted %.2f s after the trigger, but no blocks came after it.\n",
+           t_restart - t0);
+    return 1;
+  }
+  printf("Stream restarted %.2f s after the trigger (expected 0.12 to 0.25 s); "
+         "blocks flowing again %.3f s later.\n", t_restart - t0, t_flow - t_restart);
+
+  /* One more second: still flowing at the full rate, without errors? */
+  sleep_seconds(1.0);
+  t1 = now_seconds();
+  r = read_stats(d->handle, &after);
+  if(r != 0)
+  {
+    printf("FAIL: the device stopped answering after the restart (%s).\n", libusb_error_name(r));
+    return 1;
+  }
+  printf("After it: %.2f MSPS, sent %u, skipped %u, fifo %u, dma errors %u, dscr-err %u, "
+         "restarts %u (from the trigger on)\n",
+         (after.dma_blocks - at_restart.dma_blocks) * samples_per_dma_block(&after) /
+           (t1 - t_restart) / 1e6,
+         after.sent_blocks - before.sent_blocks, after.skipped_blocks - before.skipped_blocks,
+         after.adc_fifo_overflow - before.adc_fifo_overflow, after.dma_error - before.dma_error,
+         after.adc_dscr_error - before.adc_dscr_error,
+         after.stream_restarts - before.stream_restarts);
+  print_health(d, &after);
+
+  if(after.stream_restarts - before.stream_restarts != 1)
+  {
+    printf("FAIL: expected exactly 1 restart.\n");
+    ok = 0;
+  }
+  if(after.sent_blocks == at_restart.sent_blocks)
+  {
+    printf("FAIL: the USB core sent nothing after the restart (is the capture still reading?).\n");
+    ok = 0;
+  }
+  if(after.uptime_s < before.uptime_s || after.wdt_resets != before.wdt_resets)
+  {
+    printf("FAIL: the device reset.\n");
+    ok = 0;
+  }
+  if(ok)
+    printf("PASS: %s stalled the stream, and the firmware restarted it without a reset.\n",
+           test_names[test]);
   return ok ? 0 : 1;
 }
 
@@ -951,7 +1177,8 @@ int main(int argc, char **argv)
             break;
         if(test > TEST_COUNT)
         {
-          fprintf(stderr, "-T takes m0-hang, m4-hang, m4-fault or m4-stall\n");
+          fprintf(stderr, "-T takes m0-hang, m4-hang, m4-fault, m4-stall, dma-stop, adc-stop "
+                  "or stream-dead\n");
           return 1;
         }
         break;
@@ -1024,6 +1251,8 @@ int main(int argc, char **argv)
       fprintf(stderr, "%d Airspys found: pick one with -s first\n", n_dev);
     else if(set_crs)
       rc = do_set_crs(&devs[0], crs_value);
+    else if(test >= TEST_DMA_STOP && test != TEST_STREAM_DEAD)
+      rc = do_stream_test(&devs[0], test);
     else
       rc = do_test(&devs[0], test, quick);
     for(i = 0; i < n_dev; i++)
@@ -1055,10 +1284,13 @@ int main(int argc, char **argv)
     }
     if(!stats_usable(&s))
     {
-      fprintf(stderr, "%s: unexpected stats version %u size %u (newer firmware than this "
-              "tool? rebuild airspy_stats)\n", devs[i].serial, s.version, s.size);
+      fprintf(stderr, "%s: unexpected stats reply (version %u, size %u)\n", devs[i].serial,
+              s.version, s.size);
       continue;
     }
+    if(s.version > AIRSPY_STATS_VERSION)
+      fprintf(stderr, "%s: firmware stats version %u is newer than this airspy_stats (%d): "
+              "showing the counters it knows\n", devs[i].serial, s.version, AIRSPY_STATS_VERSION);
 
     if(raw)
     {

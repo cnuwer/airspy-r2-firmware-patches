@@ -1,5 +1,21 @@
 # Changelog
 
+## Patch 0008 (2026-12-12)
+
+- The firmware restarts a stalled ADC and DMA in place: about every
+  0.12 s while streaming, the main core checks that a new block has
+  arrived, and restarts both if none has, without a reset (0008). It
+  counts each restart in `stream_restarts` (stats version 5). If three
+  restarts in a row bring no samples, the watchdog resets the Airspy and
+  the reset is recorded as being for a stalled stream.
+- Stall tests for `airspy_stats -T`: `dma-stop`, `adc-stop` and
+  `stream-dead`.
+- `airspy_stats` shows stall restarts per interval (`STALLED, restarted
+  xN`), in the health line, the totals, `-r` and the JSON file
+  (`stall_restarts`, and `stall_reset` under `watchdog`), and from now on
+  reads firmware newer than itself instead of refusing it.
+- fa-funnel 1.0.31 adds a Stall restarts column to its Airspy health card.
+
 ## Tools (2026-12-12)
 
 - `airspy_stats -j FILE` writes the counters to a JSON file after every

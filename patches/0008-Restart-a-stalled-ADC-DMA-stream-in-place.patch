@@ -1,0 +1,450 @@
+From 6589e3af6677b2d0d6eb873962c0192698203de1 Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Sat, 12 Dec 2026 11:40:16 -0500
+Subject: [PATCH] Restart a stalled ADC/DMA stream in place
+
+The watchdog (0004) watches the cores, not the stream. If the ADC or its
+DMA stopped while both cores kept running, the stream would go silent
+until the host stopped and restarted it. A GPDMA bus error is one way:
+the hardware switches the channel off, and dma_isr only counted it. This
+has never been seen; the patch is insurance.
+
+While streaming, the DMA finishes a block every 1.6 ms or less. SysTick
+(every 0.12 s at the 140 MHz streaming clock) now checks dma_blocks. A
+tick with no new block since the previous one asks the main loop to
+restart the ADC and DMA in place: the same steps as a stop and a start,
+but only on the DMA side. The send ring, the publish sequence and the
+M0's accounting carry on, so the M0 just sees the next block come late
+and the host sees a gap of 0.12 to 0.24 s. The DMA ring is cleared as at
+a start, so nothing from before the stall is sent twice. The restart runs in the main loop with interrupts off, so it
+can't cut into a start, stop or rate change the M0 asked for, and it
+first checks that the same stream is still running and still has no new
+block (dma_isr has the lowest priority, so a long M0 command could hold
+it up). stream_restarts counts the restarts (stats version 5).
+
+If three restarts in a row bring no block, SysTick stops feeding the
+watchdog (unless the boot-loop guard has resets off), and the chip resets
+5 s later. A word in the reset history marks why, and the next boot
+reports AIRSPY_WDT_STALL. A core that hangs at the same time is still
+caught by the existing checks, which come first, so a hang isn't
+reported as a stall.
+
+New AIRSPY_TEST_CRASH tests, only while streaming: 5 switches the ADC's
+DMA channel off, 6 resets the ADC, 7 switches the DMA off and makes
+every restart leave the ADC off, so the watchdog has to reset. A test's
+dead stream ends when the host starts a new stream.
+
+The M0 is unchanged apart from two constants. The reply grows from 104
+to 124 bytes: it now also covers the four internal words that followed
+the version 4 fields (M0 LAST_SENT, INFLIGHT and HEARTBEAT, and the test
+word), which stay where they are because the M0 reaches them with short
+offsets, and the new counter comes after them. Only the ring word moves,
+by one word; the M0 already reaches it with a register offset. 124 is not
+a multiple of the control endpoint's 64-byte packets: this USB stack
+sends no zero-length packet, so a host asking for more than an exact
+multiple would wait for the end of the reply until it timed out. Older
+hosts that ask for 104 bytes get the version 4 layout as before.
+
+Measured on an Airspy R2 (spare, macOS host, airspy_rx at 20 MSPS
+packed): -T dma-stop and -T adc-stop restarted the stream 0.19 s and
+0.21 s after the trigger, and blocks flowed again 7 ms later at 20.00
+MSPS, with nothing skipped, no FIFO, DMA or descriptor errors, and no
+reset. -T stream-dead: 23 restarts, then a watchdog reset 6.1 s after
+the trigger, back on USB 0.3 s later, reported as a reset for a stalled
+stream. long_stall_test.sh (host paused 3 to 45 s) passed every pause
+with stream_restarts still 0: a host that stops reading doesn't look like
+a stall. Built with the documented toolchain: the USB core is the same
+size as with 0007 (84 bytes free).
+---
+ airspy_m4/adchs.h     |   1 +
+ airspy_m4/airspy_m4.c | 124 ++++++++++++++++++++++++++++++++++++++++++
+ airspy_m4/watchdog.c  |  23 +++++++-
+ airspy_m4/watchdog.h  |   9 +++
+ common/airspy_stats.h |  53 +++++++++++++++---
+ 5 files changed, 201 insertions(+), 9 deletions(-)
+
+diff --git a/airspy_m4/adchs.h b/airspy_m4/adchs.h
+index 261bb7b..5a06ce5 100644
+--- a/airspy_m4/adchs.h
++++ b/airspy_m4/adchs.h
+@@ -31,6 +31,7 @@ extern "C"
+ #include "airspy_stats.h"
+ 
+ void ADCHS_deinit(void);
++void ADCHS_init_stop(void);
+ void ADCHS_init(uint8_t crs);
+ void ADCHS_DMA_init(uint32_t dest_addr, uint8_t packed);
+ void ADCHS_desc_init(uint8_t chan_num);
+diff --git a/airspy_m4/airspy_m4.c b/airspy_m4/airspy_m4.c
+index 2597068..979d4cb 100644
+--- a/airspy_m4/airspy_m4.c
++++ b/airspy_m4/airspy_m4.c
+@@ -94,6 +94,23 @@ volatile airspy_mcore_t *set_packing = (airspy_mcore_t *)((&cm0_data_share)+2);
+ 
+ volatile int first_start = 0;
+ 
++/*
++  Stalled stream. While streaming, the DMA finishes a block every 0.2 to
++  1.6 ms. The watchdog watches the cores, not the stream: if the ADC or its
++  DMA stopped while both cores kept running (a DMA bus error, for one,
++  switches the channel off), the stream would go silent until the host
++  restarted it. So SysTick watches the DMA block count (stream_watch_tick)
++  and, after a whole tick without a block, has the main loop restart the
++  ADC and DMA in place (adchs_restart). The host sees a gap, then carries
++  on. See AIRSPY_STALL_RESTARTS_MAX for what happens if that doesn't help.
++*/
++static volatile uint32_t stall_restart_req = 0; /* SysTick -> main loop */
++static volatile uint32_t stall_test_dead = 0;   /* AIRSPY_TEST_STREAM_DEAD: restarts leave the ADC off */
++static uint32_t watch_armed = 0;  /* SysTick only, from here down */
++static uint32_t watch_gen;
++static uint32_t watch_blocks;
++static uint32_t stall_tries = 0;  /* restarts asked for since the last DMA block */
++
+ /*
+ uint32_t nb_cycles[5] = { 0 };
+ uint32_t data_counter = 0;
+@@ -461,6 +478,7 @@ void adchs_start(uint8_t chan_num)
+   ADCHS_desc_init(chan_num);
+   ADCHS_DMA_init((uint32_t)ADCHS_DATA_BUFFER, use_packing);
+   adchs_first_block = 1;
++  stall_test_dead = 0; /* a test's dead stream ends with the stream */
+ 
+   led_on();
+   LPC_ADCHS->TRIGGER = 1;
+@@ -485,6 +503,109 @@ void adchs_stop(void)
+   __asm__("cpsie i");
+ }
+ 
++/*
++  Restart the ADC and its DMA in place after a stall (main loop only). Like
++  a stop then a start, but only on the DMA side: the send ring, the publish
++  sequence and the M0's accounting carry on, so the M0 just sees the next
++  block come late. The DMA ring is cleared as at a start, so nothing from
++  before the stall is sent twice (packed, the first block after it is
++  that cleared block, as after a start).
++*/
++static void adchs_restart(void)
++{
++  uint32_t *dst = (uint32_t *)ADCHS_DATA_BUFFER;
++  int i;
++
++  __asm__("cpsid i");
++  /*
++    Still wanted? Since SysTick asked, the host may have stopped or
++    restarted streaming, or a block may have arrived after all (dma_isr has
++    the lowest priority, so a long M0 command can hold it up).
++  */
++  if(stall_restart_req && adchs_started && stream_gen == watch_gen &&
++     shared_stats->dma_blocks == watch_blocks)
++  {
++    ADCHS_deinit();
++    for(i = 0; i < (ADCHS_DATA_BUFFER_SIZE_BYTE / 4); i++)
++    {
++      dst[i] = 0;
++    }
++    usb_bulk_buffer_offset_m4[0] = ADCHS_DATA_TRANSFER_SIZE_BYTE;
++    last_offset_m4 = ADCHS_DATA_TRANSFER_SIZE_BYTE;
++    stream_gen++;
++    shared_stats->stream_restarts++;
++
++    ADCHS_init(adc_crs_select());
++    ADCHS_desc_init(DEFAULT_ADCHS_CHAN);
++    ADCHS_DMA_init((uint32_t)ADCHS_DATA_BUFFER, use_packing);
++    adchs_first_block = 1;
++    if(!stall_test_dead)
++    {
++      LPC_ADCHS->TRIGGER = 1;
++      __asm("dsb");
++    }
++  }
++  stall_restart_req = 0;
++  __asm__("cpsie i");
++}
++
++/*
++  Called from SysTick (watchdog.c), every 0.12 s while streaming. A tick
++  with no new DMA block since the previous one asks the main loop for a
++  restart. Each (re)start gets a whole tick before it is judged. Returns 0
++  once more than AIRSPY_STALL_RESTARTS_MAX restarts in a row have brought
++  no block, until a block arrives or the host stops streaming.
++*/
++uint32_t stream_watch_tick(void)
++{
++  uint32_t blocks = shared_stats->dma_blocks;
++  uint32_t gen = stream_gen;
++
++  if(!adchs_started)
++  {
++    watch_armed = 0;
++    stall_tries = 0;
++    stall_restart_req = 0;
++    return 1;
++  }
++  if(!watch_armed || gen != watch_gen)
++  {
++    watch_armed = 1;
++    watch_gen = gen;
++    watch_blocks = blocks;
++  }
++  else if(blocks != watch_blocks)
++  {
++    watch_blocks = blocks;
++    stall_tries = 0;
++  }
++  else
++  {
++    stall_restart_req = 1;
++    if(stall_tries <= AIRSPY_STALL_RESTARTS_MAX)
++      stall_tries++;
++  }
++  return stall_tries <= AIRSPY_STALL_RESTARTS_MAX;
++}
++
++/* Stalled-stream tests (AIRSPY_TEST_DMA_STOP and up, from watchdog_test) */
++void stream_test(uint32_t test)
++{
++  if(!adchs_started)
++    return;
++
++  if(test == AIRSPY_TEST_DMA_STOP || test == AIRSPY_TEST_STREAM_DEAD)
++  {
++    if(test == AIRSPY_TEST_STREAM_DEAD)
++      stall_test_dead = 1;
++    LPC_GPDMA->C0CONFIG &= ~1UL; /* channel off, as the GPDMA does after an error */
++  }
++  else if(test == AIRSPY_TEST_ADC_STOP)
++  {
++    ADCHS_init_stop(); /* ADC reset: no more samples, the DMA waits for them */
++  }
++}
++
+ void dma_isr(void) 
+ {
+   uint32_t status;
+@@ -736,6 +857,9 @@ int main(void)
+   {
+     signal_wfe();
+     watchdog_m4_loops++;
++
++    if(stall_restart_req)
++      adchs_restart();
+   
+     /*
+       A DMA block is finished: move it from the DMA ring to the send
+diff --git a/airspy_m4/watchdog.c b/airspy_m4/watchdog.c
+index 880206f..30acc4c 100644
+--- a/airspy_m4/watchdog.c
++++ b/airspy_m4/watchdog.c
+@@ -14,6 +14,9 @@
+  * an M0 that never shows a heartbeat within AIRSPY_WDT_M0_GRACE_S of boot. The M0
+  * main loop and USB stack are not watched: stuck there looks the same as a
+  * host that stopped reading, which must not reset the device.
++ * The stream itself has its own check (stream_watch_tick in airspy_m4.c):
++ * a stalled ADC or DMA is restarted in place, and only if that fails does
++ * SysTick stop feeding the watchdog, noting why in the reset history.
+  *
+  * The reset history (airspy_retained_t) survives the watchdog reset in RAM.
+  * It is also how a watchdog reset is recognised: on the LPC43xx neither the
+@@ -77,7 +80,7 @@ void watchdog_boot(void)
+ {
+   volatile airspy_retained_t *r = AIRSPY_RETAINED;
+   volatile airspy_stats_t *s = AIRSPY_SHARED_STATS;
+-  uint32_t was_wdt;
++  uint32_t was_wdt, was_stall;
+   uint32_t flags = 0;
+   uint32_t prev_uptime = 0;
+ 
+@@ -93,7 +96,9 @@ void watchdog_boot(void)
+     WDRESET is enabled.
+   */
+   was_wdt = (r->magic == AIRSPY_RETAINED_MAGIC) && (r->armed == AIRSPY_RETAINED_ARMED);
++  was_stall = was_wdt && (r->stall_note == AIRSPY_RETAINED_STALL);
+   r->armed = 0;
++  r->stall_note = 0;
+   WWDT_MOD = WWDT_MOD & ~WWDT_MOD_WDTOF;
+ 
+   if(was_wdt)
+@@ -128,6 +133,8 @@ void watchdog_boot(void)
+ 
+   if(was_wdt)
+     flags |= AIRSPY_WDT_LAST_RESET;
++  if(was_stall)
++    flags |= AIRSPY_WDT_STALL;
+   flags |= r->fault_core & (AIRSPY_WDT_FAULT_M0 | AIRSPY_WDT_FAULT_M4);
+ 
+   wdt_reset_enabled = (r->quick_resets < AIRSPY_WDT_GUARD_COUNT);
+@@ -177,6 +184,7 @@ void sys_tick_handler(void)
+   volatile airspy_stats_t *s = AIRSPY_SHARED_STATS;
+   uint32_t m0 = AIRSPY_SHARED_M0_HEARTBEAT;
+   uint32_t m4 = watchdog_m4_loops;
++  uint32_t stream_ok = stream_watch_tick();
+   uint32_t tc, tv;
+ 
+   /* Wake the M0: its M4-event interrupt advances its heartbeat by next tick */
+@@ -195,6 +203,13 @@ void sys_tick_handler(void)
+     return; /* M0 made no progress */
+   if(!m0_seen && r->uptime_s >= AIRSPY_WDT_M0_GRACE_S)
+     return; /* M0 never came up */
++  if(!stream_ok && wdt_reset_enabled)
++  {
++    /* Both cores run, but the stream stays stalled after restarts: reset */
++    r->stall_note = AIRSPY_RETAINED_STALL;
++    return;
++  }
++  r->stall_note = 0;
+   seen_m0 = m0;
+   seen_m4 = m4;
+ 
+@@ -242,6 +257,12 @@ void watchdog_test(uint32_t test)
+         __asm__ volatile("nop");
+       }
+ 
++    case AIRSPY_TEST_DMA_STOP:
++    case AIRSPY_TEST_ADC_STOP:
++    case AIRSPY_TEST_STREAM_DEAD:
++      stream_test(test & 0xFFFF);
++      break;
++
+     default:
+       break;
+   }
+diff --git a/airspy_m4/watchdog.h b/airspy_m4/watchdog.h
+index 1dad3a7..3f38737 100644
+--- a/airspy_m4/watchdog.h
++++ b/airspy_m4/watchdog.h
+@@ -39,6 +39,15 @@ void watchdog_start(void);
+ /* AIRSPY_TEST_CRASH codes meant for the M4 (called from m0core_isr) */
+ void watchdog_test(uint32_t test);
+ 
++/*
++  In airspy_m4.c. stream_watch_tick: the stalled-stream check, called from
++  SysTick; returns 0 once restarts have failed to bring the stream back, so
++  the watchdog stops being fed. stream_test: the stalled-stream tests
++  (AIRSPY_TEST_DMA_STOP and up).
++*/
++uint32_t stream_watch_tick(void);
++void stream_test(uint32_t test);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/common/airspy_stats.h b/common/airspy_stats.h
+index 7bea347..09265e6 100644
+--- a/common/airspy_stats.h
++++ b/common/airspy_stats.h
+@@ -103,7 +103,7 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+  * bits 15..0 = distance between blocks in the ring (16 KiB unpacked, 8 KiB
+  * packed), bits 31..16 = number of block slots in the ring.
+  */
+-#define AIRSPY_RING_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 30)
++#define AIRSPY_RING_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 31) /* right after the stats */
+ #define AIRSPY_SHARED_RING \
+   (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_RING_WORD_OFFSET)))
+ #define AIRSPY_RING_WORD(stride, slots) ((((uint32_t)(slots)) << 16) | ((uint32_t)(stride) & 0xFFFFUL))
+@@ -114,7 +114,10 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+ /*
+  * Counters, returned as-is by the AIRSPY_GET_STATS vendor request
+  * (device to host, little-endian; 64 bytes up to version 2, 80 in 3,
+- * 104 from 4).
++ * 104 in 4, 124 from 5). Fields are only ever added at the end. The size
++ * must not be a multiple of 64 (the control endpoint's packet size): this
++ * USB stack sends no zero-length packet, so a host that asked for more
++ * would wait for the end of the reply until it timed out.
+  * The reply is cut to the host's wLength, so a host that asks for 64 bytes
+  * still gets the version 2 layout.
+  * Each field has a single writer core, noted below. All counters are
+@@ -122,9 +125,10 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+  * two reads. Fields are updated while being read, so one reply can mix
+  * values from slightly different moments.
+  */
+-#define AIRSPY_STATS_VERSION (4) /* 2: reserved field became adc_hot_blocks
++#define AIRSPY_STATS_VERSION (5) /* 2: reserved field became adc_hot_blocks
+                                      3: ADC bias current (CRS) and ADC rate
+-                                     4: uptime, watchdog and reset history */
++                                     4: uptime, watchdog and reset history
++                                     5: stalled-stream restarts */
+ 
+ /*
+  * "Hot" threshold for adc_hot_blocks, in ADC codes from mid-scale (2048).
+@@ -175,6 +179,17 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+ #define AIRSPY_WDT_M0_SEEN    (1UL << 3) /* the M0 heartbeat has been seen (M0 checks active) */
+ #define AIRSPY_WDT_FAULT_M0   (1UL << 4) /* last fault was on the M0 (USB) core */
+ #define AIRSPY_WDT_FAULT_M4   (1UL << 5) /* last fault was on the M4 core */
++#define AIRSPY_WDT_STALL      (1UL << 6) /* this boot followed a watchdog reset for a stalled stream */
++
++/*
++ * Stalled stream (airspy_m4.c): while streaming, the DMA finishes a block
++ * every 1.6 ms or less. If none arrives for a whole SysTick interval
++ * (0.12 s at the 140 MHz streaming clock) while both cores keep running,
++ * the M4 restarts the ADC and its DMA in place and counts it in
++ * stream_restarts. If this many restarts in a row bring no block, it stops
++ * feeding the watchdog, which resets the chip (AIRSPY_WDT_STALL).
++ */
++#define AIRSPY_STALL_RESTARTS_MAX (3)
+ 
+ typedef struct
+ {
+@@ -214,6 +229,13 @@ typedef struct
+   uint32_t m4_slow_blocks;    /* M4: blocks the DMA moved on from while the M4 was still reading
+                                  them out of the DMA ring (it may then share a RAM bank with the
+                                  DMA, which can overflow the ADC FIFO); should stay 0 */
++  /* Version 5 */
++  uint32_t internal[4];       /* not counters: the M0's LAST_SENT, INFLIGHT and HEARTBEAT
++                                 words and the test word (below), which used to follow the
++                                 version 4 fields. The M0 reaches them with short offsets,
++                                 so moving them would cost M0 code it has no room for. */
++  uint32_t stream_restarts;   /* M4: ADC and DMA restarted in place after a stall (see
++                                 AIRSPY_STALL_RESTARTS_MAX); should stay 0 */
+ } airspy_stats_t;
+ 
+ #define AIRSPY_SHARED_STATS \
+@@ -260,7 +282,11 @@ typedef struct
+ #define AIRSPY_TEST_M4_HANG   (2) /* M4: interrupts off, spin */
+ #define AIRSPY_TEST_M4_FAULT  (3) /* M4: undefined instruction (fault handler, then lockup) */
+ #define AIRSPY_TEST_M4_STALL  (4) /* M4: spin inside an interrupt, main loop starved */
+-#define AIRSPY_TEST_MAX       (4)
++/* Stalled-stream tests: only while streaming; the stream should carry on */
++#define AIRSPY_TEST_DMA_STOP  (5) /* M4: switch the ADC's DMA channel off (as a DMA error does) */
++#define AIRSPY_TEST_ADC_STOP  (6) /* M4: reset the ADC, so it stops converting */
++#define AIRSPY_TEST_STREAM_DEAD (7) /* M4: DMA off, and restarts leave the ADC off: the watchdog resets */
++#define AIRSPY_TEST_MAX       (7)
+ 
+ /*
+  * Reset history, kept across watchdog resets (RAM keeps its contents through
+@@ -279,19 +305,30 @@ typedef struct
+   uint32_t fault_pc;     /* program counter of the last fault */
+   uint32_t fault_note;   /* fault handler: faulting PC, bit 0 set on the M0 (a PC is even); 0 = none */
+   uint32_t armed;        /* AIRSPY_RETAINED_ARMED while a resetting watchdog runs (see watchdog.c) */
++  uint32_t stall_note;   /* AIRSPY_RETAINED_STALL while the watchdog goes unfed for a stalled stream */
+ } airspy_retained_t;
+ 
+ #define AIRSPY_RETAINED_WORD_OFFSET (240)
+ #define AIRSPY_RETAINED_MAGIC (0x5753A11BUL)
+ #define AIRSPY_RETAINED_ARMED (0xA4ED5EEDUL)
++#define AIRSPY_RETAINED_STALL (0x57A11ED5UL)
+ #define AIRSPY_RETAINED \
+   ((volatile airspy_retained_t *)((&cm4_data_share) + AIRSPY_RETAINED_WORD_OFFSET))
+ 
+-/* Compile-time checks: 104-byte reply, no overlap, everything fits in the 1 KiB page */
+-typedef char airspy_stats_size_check[(sizeof(airspy_stats_t) == 104) ? 1 : -1];
++/*
++ * Compile-time checks: 124-byte reply (not a multiple of 64), its internal
++ * words are the ones the macros above use, no overlap, everything fits in
++ * the 1 KiB page
++ */
++typedef char airspy_stats_size_check[(sizeof(airspy_stats_t) == 124) ? 1 : -1];
++typedef char airspy_stats_internal_check[
++  ((AIRSPY_M0_LAST_SENT_WORD_OFFSET - AIRSPY_STATS_WORD_OFFSET) * 4 == 104 &&
++   AIRSPY_M0_INFLIGHT_WORD_OFFSET == AIRSPY_M0_LAST_SENT_WORD_OFFSET + 1 &&
++   AIRSPY_M0_HEARTBEAT_WORD_OFFSET == AIRSPY_M0_LAST_SENT_WORD_OFFSET + 2 &&
++   AIRSPY_TEST_WORD_OFFSET == AIRSPY_M0_LAST_SENT_WORD_OFFSET + 3) ? 1 : -1];
+ typedef char airspy_stats_overlap_check[
+   ((AIRSPY_STATS_WORD_OFFSET * 4 + sizeof(airspy_stats_t)) <=
+-   (AIRSPY_M0_LAST_SENT_WORD_OFFSET * 4)) ? 1 : -1];
++   (AIRSPY_SLOT_TABLE_WORD_OFFSET * 4)) ? 1 : -1];
+ typedef char airspy_stats_order_check[
+   ((AIRSPY_M0_INFLIGHT_WORD_OFFSET < AIRSPY_M0_HEARTBEAT_WORD_OFFSET) &&
+    (AIRSPY_TEST_WORD_OFFSET < AIRSPY_RING_WORD_OFFSET) &&
+-- 
+2.43.0
+

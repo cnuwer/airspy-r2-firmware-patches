@@ -14,8 +14,8 @@ If the firmware ever hangs, the receiver stays plugged in but goes silent.
 And it can only hold about half a millisecond of samples if the computer
 is briefly slow to collect them.
 
-These seven patches to Airspy's firmware ([airspyone_firmware], commit
-`cf1a374`) add five improvements. Your existing software (airspy_adsb,
+These eight patches to Airspy's firmware ([airspyone_firmware], commit
+`cf1a374`) add six improvements. Your existing software (airspy_adsb,
 airspy_rx, SDR++, dump1090 and so on) needs no changes: the Airspy looks
 and streams the same. The new features are reached through a few extra USB
 requests that only the tools in this repository use.
@@ -36,13 +36,15 @@ firmware, even from a device that no longer shows up on USB.
 | **Overload gauge, "hot"** (0002) | Counts blocks where the signal came within 3 dB of the tuner's limit. | Too much gain makes the tuner compress strong signals, which hurts reception. The ADC's own clip flags never catch it, because the tuner saturates first. | Watch the `hot` percentage when choosing gain. |
 | **ADC current matched to the sample rate** (0003) | At 24 MSPS the ADC now gets the bias current NXP specifies for that speed. Nothing changes at 20 MSPS or below. | Halves the ADC's step-size error at 24 MSPS. | Nothing; it's automatic. `airspy_stats -c` can override it. |
 | **Watchdog** (0004) | If the firmware ever hangs or crashes, the Airspy resets itself within about 5 s, reconnects, and records why. | A crash used to leave the receiver dead until someone unplugged it. | Nothing. Make sure your decoder restarts after a USB reconnect. `airspy_stats` shows the reset history. |
+| **Stalled-stream restart** (0008) | If samples stop coming from the ADC while the firmware itself keeps running, the Airspy restarts the ADC within about a quarter of a second, without a reset, and counts it. If three restarts don't help, the watchdog resets it. | A stream that stopped this way would have stayed silent until the decoder was restarted. It has never been seen; this is insurance. | Nothing. `airspy_stats` shows `stream_restarts`, which should stay 0. |
 | **Bigger buffer with catch-up** (0005, 0006) | The Airspy keeps four times as much data waiting for USB, and after a hiccup it sends what piled up in order instead of jumping ahead. | In tests, pauses on the computer of up to 1.5 ms (16-bit) or 2.5 ms (packed), which cost stock firmware hundreds of corrupted blocks, now cost nothing. Longer ones are counted exactly. | Nothing. `airspy_stall` measures it. |
 
 Tested on three Airspy R2s: a spare on a macOS host, through every test
 in this README, and two in service on Linux ADS-B stations (airspy_adsb,
 packed). The first ran alongside an identical station left on stock
 firmware: it sent 348 million blocks without losing one, and decoded as
-well as before. Both now run all seven patches at 20 MSPS; one also ran for 10 hours at 24 MSPS
+well as before. Both run 0001-0007 at 20 MSPS; one also ran for 10 hours at 24 MSPS.
+0008 was tested on the spare
 (see [What was and wasn't verified](#what-was-and-wasnt-verified)). The
 tools run on Linux (including Raspberry Pi) and macOS.
 
@@ -73,7 +75,7 @@ tools run on Linux (including Raspberry Pi) and macOS.
        cc -O2 -Wall -o airspy_stats airspy_stats.c $(pkg-config --cflags --libs libusb-1.0)
        ./airspy_stats -r
 
-   The first line should include `version=4`.
+   The first line should include `version=5`.
 5. **Use it:** start your decoder as usual, then `./airspy_stats -i 60`.
 
 To go back, flash your backup: `airspy_spiflash -w my_backup.bin`
@@ -99,7 +101,7 @@ Airspy's udev rules on Linux).
 | `nohup ./airspy_stats -i 300 >> airspy.log 2>&1 &` | Long-term log, every 5 minutes, that keeps running after you log out (`-n 288` stops it after a day; `pkill -x airspy_stats` stops it early and writes totals). On a Mac, put `caffeinate -i` after `nohup` so it doesn't sleep. |
 | `./airspy_stats -i 10 -Q -j stats.json` | Also write the counters to a JSON file after every poll (`-j`), without a line per interval (`-Q`). This is what the service below runs. |
 | `./airspy_stats -c 1` / `-c auto` | Set the ADC current (CRS 0-4), or return it to automatic. |
-| `./airspy_stats -T m4-hang` | Crash the Airspy on purpose to test the watchdog. Spare units only. |
+| `./airspy_stats -T m4-hang` | Crash the Airspy on purpose to test the watchdog, or stall its stream to test the restart (`dma-stop`, `adc-stop`, `stream-dead`, while streaming). Spare units only. |
 
 When it starts, it prints a health line for each Airspy:
 
@@ -124,6 +126,7 @@ Then one line per interval, for example over one minute in packed mode:
 | `fifo` | The ADC's input buffer overflowed: samples dropped before they reached the Airspy's own buffer | 0 | Any |
 | `dma`, `dscr-err` | Hardware errors moving samples; `dscr-err` means a sample was converted before the ADC was fully awake | 0 | Any |
 | `m4-behind`, `m4-slow` | The main core fell behind (shown only when it happens) | absent | Any |
+| `STALLED, restarted` | The stream stopped and the firmware restarted it (patch 0008; shown only when it happens) | absent | Any: samples stopped coming from the ADC for 0.12 s or more |
 | `restarted` | The stream was stopped and started in that interval | | Its counts cover only part of the interval, and can include skipped blocks or a `clip` from the stop and start (see [Known behaviour](#known-behaviour)) |
 
 The counters are counts of **blocks**: 8192 samples unpacked, 4096 packed.
@@ -151,7 +154,10 @@ station, in `tools/`:
 file (format 1) holds, per Airspy: its serial, sample rate, packing,
 uptime and watchdog state; `device`, the counters since the Airspy
 started; `interval`, the changes over the last poll; and `polled`, the
-totals since airspy_stats started, carried across device resets. Each poll
+totals since airspy_stats started, carried across device resets. With
+patch 0008, each set of counters has `stall_restarts` (`null` before),
+and the watchdog part says whether the last reset was for a stalled
+stream (`stall_reset`). Each poll
 is one small USB control request, which the firmware answers in
 microseconds while streaming carries on.
 
@@ -236,8 +242,11 @@ there and run the scripts from there too: `crs_ab.sh` and
     real samples; this firmware starts with the first real samples.
   - At 24 MSPS the ADC runs at bias current 1 instead of 0.
   - A watchdog reset looks like a brief unplug and replug.
-- **Rebuild `airspy_stats` with the firmware.** An older copy refuses
-  firmware that reports a newer counter layout.
+- **Rebuild `airspy_stats` with the firmware.** A copy from before patch
+  0008 refuses firmware with a newer counter layout. From 0008 on, it reads
+  newer layouts too and shows the counters it knows.
+- **A stalled-stream restart (0008) costs 0.12 to 0.24 s of samples**, a
+  gap the decoder sees like a short USB hiccup.
 - **Only the R2 has been tested.** The Airspy Mini shares much of this firmware but was not tried.
 - **Uptime is approximate.** It counts on the watchdog's own clock, the
   chip's internal RC oscillator, which is only accurate to a percent or
@@ -294,6 +303,7 @@ works, followed by a log of what was verified.
 - `0005-Buffer-more-samples-and-catch-up-in-order-after-a-US.patch`: 64 KiB send ring, in-order catch-up after a USB stall, the `m4_slow_blocks` counter
 - `0006-Double-the-send-ring-to-128-KiB-across-both-local-SR.patch`: 128 KiB send ring split across both local SRAM banks, slot table (section 8)
 - `0007-Don-t-count-the-ADC-s-start-up-flags-as-errors.patch`: leaves the ADC's start-up flags out of the error counters (section 9)
+- `0008-Restart-a-stalled-ADC-DMA-stream-in-place.patch`: restarts a stalled ADC and DMA in place, the `stream_restarts` counter, stats version 5, three stall tests (section 10)
 
 Each patch's commit message explains the change and lists what was
 measured on hardware. To build a subset, pass the patches you want:
@@ -302,7 +312,7 @@ before them, so pick a prefix of the series.
 
 `tools/`:
 
-- `airspy_stats.c`: reader tool (Linux or macOS); `-c` sets the ADC current, `-T` tests the watchdog, `-j` writes the counters to a JSON file
+- `airspy_stats.c`: reader tool (Linux or macOS); `-c` sets the ADC current, `-T` tests the watchdog and the stall restart, `-j` writes the counters to a JSON file
 - `airspy-stats.service`: systemd unit that runs airspy_stats in the background for fa-funnel's Airspy health card
 - `airspy_stall.c`: streams and pauses the host on purpose, to measure how long a stall the firmware rides out
 - `adc_headroom.py`: measures how close a raw capture gets to ADC full scale
@@ -411,7 +421,7 @@ directory, so it doesn't need sudo.)
 
 **If the build (manual or script) stops with "region `ram_ahb2' overflowed" (or "will not fit
 in region")**: the USB core (M0) runs from a fixed 16 KiB RAM area, and
-its code and data must fit in 12,288 bytes of it. With all seven patches it
+its code and data must fit in 12,288 bytes of it. With all eight patches it
 uses 12,204 (measured), leaving 84. If a later change doesn't fit, the link
 fails and nothing gets flashed.
 
@@ -424,11 +434,11 @@ Unplug and replug the Airspy, then check:
     airspy_info
 
 The firmware version comes from `git describe` at build time. A build of
-unpatched `cf1a374` reads `v1.0.0-rc10-6-8-gcf1a374`; a build of all seven
+unpatched `cf1a374` reads `v1.0.0-rc10-6-8-gcf1a374`; a build of all eight
 patches reads
-`v1.0.0-rc10-6-15-g` plus a commit hash that differs from build to build,
+`v1.0.0-rc10-6-16-g` plus a commit hash that differs from build to build,
 followed by the date of the last patch. `./airspy_stats -r` showing
-`version=4` is the surer check.
+`version=5` is the surer check.
 
 ## 4. Read the counters
 
@@ -442,10 +452,12 @@ Build the reader in `tools/`, on the machine the Airspy is plugged into:
     ./airspy_stats -s 1693 -i 10   # one device, by the last digits of its serial
     ./airspy_stats -c 1            # ADC current: CRS 0..4 or auto (patch 0003, section 6)
     ./airspy_stats -T m4-hang      # watchdog test: the device resets (patch 0004, section 7)
+    ./airspy_stats -T dma-stop     # stall test while streaming: the stream restarts (patch 0008, section 10)
 
 If it can't open the device, run it with sudo. Devices still on stock
-firmware are reported and skipped. Rebuild the tool whenever you flash a
-new build: older copies reject the larger replies of newer firmware.
+firmware are reported and skipped. Rebuild the tool when you flash a new
+build: copies from before patch 0008 reject its replies. Later copies
+accept newer firmware and show the counters they know.
 
 ### Test with airspy_rx (no airspy_adsb needed)
 
@@ -597,6 +609,8 @@ on USB but stops delivering samples until someone unplugs it. With 0004:
   looks the same as a decoder that stopped reading, and a device shouldn't
   reset because its host is slow. Flash erases (seconds long) run in an
   interrupt that the heartbeat interrupt preempts, so they shouldn't trip it.
+  Nor does it see the samples: a stream that stops while both cores keep
+  running is patch 0008's job (section 10).
 - **Boot-loop guard:** if the watchdog fires 3 times in a row, each within
   60 s of boot, it stops resetting until the Airspy is replugged, so a bad
   build can't lock you out of reflashing over USB.
@@ -617,7 +631,7 @@ and while polling, if the device resets, it follows it:
 ### Test it (spare Airspy, nothing else using it)
 
 1. Flash a build that includes 0004 and rebuild `airspy_stats`.
-2. `./airspy_stats -r`: expect `version=4` and `wdt_flags=0x9` (watchdog on,
+2. `./airspy_stats -r`: expect `version=4` or later and `wdt_flags=0x9` (watchdog on,
    USB core heartbeat seen).
 3. Run each test. Each one waits until the Airspy has been up 60 s (so the
    tests don't trip the boot-loop guard), crashes it on purpose, waits for
@@ -714,7 +728,7 @@ was refilled while it was still being sent.
 
 ### Test it
 
-1. Build with all seven patches (`./build-airspy-fw.sh`), flash, replug,
+1. Build with all the patches (`./build-airspy-fw.sh`), flash, replug,
    and build the tools in `tools/` from the latest sources:
 
        cd tools
@@ -811,7 +825,7 @@ expected. No ADC FIFO overflows or slow main-core blocks, and every pause
 up to 1.5 ms was caught up in full despite the smaller USB margin (36 MB/s
 of a USB 2.0 link).
 
-To test it yourself, build with all seven patches, flash, and repeat steps
+To test it yourself, build with all the patches, flash, and repeat steps
 2 to 4 above.
 
 ## 9. ADC start-up flags (patch 0007)
@@ -845,6 +859,61 @@ read them again:
 
 `stream_starts` goes up by one per run; with the antenna off, the other
 four stay at 0.
+
+## 10. Stalled stream (patch 0008)
+
+The watchdog (section 7) watches the two cores, not the samples. If the
+ADC, or the DMA that moves its samples into RAM, stopped while both cores
+kept running, the Airspy would stay on USB and answer requests but send
+nothing until the decoder stopped and restarted the stream. A DMA bus
+error is one way that could happen: the chip switches the DMA channel
+off. It has never been seen on these units; 0008 is insurance.
+
+With 0008:
+
+- While streaming, the main core checks about every 0.12 s that a new
+  block has arrived since the last check (one arrives every 0.2 ms packed
+  at 20 MSPS). If none has, it restarts the ADC and DMA in place. The
+  decoder sees a gap of 0.12 to 0.24 s, then the stream carries on; the
+  Airspy doesn't reset or leave USB.
+- Each restart counts in `stream_restarts`. `airspy_stats` marks the
+  interval `STALLED, restarted xN`, and the health line and totals show
+  the count; fa-funnel 1.0.31 has a Stall restarts column. It should
+  stay 0.
+- If three restarts in a row bring no samples, the firmware lets the
+  watchdog reset the Airspy, about 6 s after the stall. The health line
+  after it says `its stream had stalled and would not restart`.
+- A computer that stops reading doesn't count: the Airspy keeps making
+  blocks and counts them as skipped, as before.
+
+### Test it (spare Airspy)
+
+Start a capture in one terminal, then run the tests in another:
+
+    airspy_rx -r /dev/null -t 5 -a 20000000 -p 1
+    ./airspy_stats -T dma-stop      # DMA switched off: expect a restart, no reset
+    ./airspy_stats -T adc-stop      # ADC reset: expect a restart, no reset
+    ./airspy_stats -T stream-dead   # DMA off and every restart fails: expect a watchdog reset
+
+`dma-stop` and `adc-stop` print when the restart came (expect 0.12 to 0.25
+s after the trigger), check that blocks flow again at the full rate, and
+print PASS. `stream-dead` waits until the Airspy has been up 60 s, like the
+watchdog tests, and ends in a reset, so the capture loses the device: stop
+it with Ctrl-C afterwards. To check that host pauses don't set it off, run
+`long_stall_test.sh`; `./airspy_stats -r` should still show
+`stream_restarts=0`.
+
+### The counter layout
+
+Stats version 5 replies with 124 bytes: the 104 of version 4, then four
+words of the USB core's own bookkeeping (not counters), then
+`stream_restarts` at byte 120. Those four words already sat right after
+the version 4 fields, and the USB core reaches them with short offsets:
+moving them would have cost USB-core code, which has 84 bytes left. The
+size also avoids a multiple of 64 bytes, because the firmware's USB stack
+doesn't end such a reply with a zero-length packet, and a host asking for
+more would wait until it timed out. A host that asks for 104 bytes still
+gets the version 4 layout.
 
 ## What was and wasn't verified
 
@@ -1027,6 +1096,20 @@ four stay at 0.
   errors. Over the same hours, the other station, at 20 MSPS, verified
   9% to 25% fewer radar replies (DF5, DF16, DF20, DF21) and slightly more
   ADS-B positions. That is a decoder result, not a firmware one.
+- Patch 0008: both cores compile with no new warnings. In a clang build the
+  USB core's code changes by two constants and nothing else; with the
+  documented toolchain it is the same size as with 0007 (12,204 of 12,288
+  bytes). The new `airspy_stats` tests and version 5 output ran against a
+  simulated Airspy: a restart, no restart, a reset instead, a stream that
+  never comes back, stock and version 4 firmware.
+- Patch 0008 on hardware (spare R2, macOS host, 20 MSPS packed): `-T
+  dma-stop` and `-T adc-stop` restarted the stream 0.19 s and 0.21 s after
+  the trigger, and blocks flowed again 7 ms later at 20.00 MSPS, with
+  nothing skipped, no FIFO, DMA or descriptor errors, and no reset. `-T
+  stream-dead`: 23 restarts, then a watchdog reset 6.1 s after the
+  trigger, back on USB 0.3 s later and reported as a reset for a stalled
+  stream. `long_stall_test.sh` passed every pause (3 to 45 s) with
+  `stream_restarts` still 0.
 
 ### Measuring headroom directly: adc_headroom.py
 
