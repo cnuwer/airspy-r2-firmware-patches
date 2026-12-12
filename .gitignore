@@ -1,0 +1,15 @@
+# Build output and the cached toolchain (build-airspy-fw.sh)
+out/
+cache/
+
+# Firmware images and captures: binaries go on the Releases page
+*.bin
+*.raw
+
+# Tools built in place
+tools/airspy_stats
+tools/airspy_stall
+tools/seqsim
+
+__pycache__/
+.DS_Store

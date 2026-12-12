@@ -1,0 +1,314 @@
+From 9fe0ef7e65c1e8db20019b7c70079ecc3f98f5c2 Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Thu, 10 Dec 2026 11:47:02 -0500
+Subject: [PATCH 6/7] Double the send ring to 128 KiB, across both local SRAM
+ banks
+
+With patch 0005 the 64 KiB send ring rides out host stalls of up to
+about 0.8 ms (16-bit) and 1.2 ms (packed) at 20 MSPS. Its 72 KiB bank has
+no room left, but the 128 KiB bank that holds the M4's code has about
+90 KiB free: the code takes 22 KiB.
+
+- The send ring becomes two 64 KiB halves: A at 0x10081000, as before,
+  and B at 0x1000C000, between the M4's code and the staging buffer. A
+  linker check keeps the code below half B, leaving it about 25 KiB to
+  grow.
+- 8 slots of 16 KiB unpacked, 16 of 8 KiB packed. Slots alternate
+  between the halves (even in A, odd in B), so the block USB is sending
+  and the one the M4 is writing are normally in different banks.
+- At each ADC start the M4 writes the slots' addresses to a 16-word
+  table in the shared page; the M0 sends block n from table[n mod
+  slots]. Sequence numbers, the send depth (slots - 2) and the
+  skipped/late/overrun rules are as in 0005.
+- Margin at 20 MSPS: (slots - 2) blocks, 6 x 0.41 ms = 2.5 ms unpacked
+  and 14 x 0.2 ms = 2.9 ms packed.
+
+Half B shares its bank with the M4's instruction fetches. A test build
+with the whole 64 KiB ring in that bank streamed valid data in both
+modes with no ADC FIFO overflows, no slow M4 reads and every block
+accounted for through 45 s host pauses; only USB catch-up after a stall
+got a little slower (packed, 1 ms pauses: 71 blocks lost per 50 pauses
+instead of 8). Here only every other slot is in that bank.
+
+A bit-exact model of the M4 and M0 arithmetic (seqsim.c, built with
+-DRING_SIZE=0x20000u) passes the same 300 random runs as 0005 with 8 and
+16 slots: long stalls, restarts, mode changes, sequence wrap.
+
+Measured on an Airspy R2 (macOS host, 20 MSPS), lost / corrupted blocks
+per 50 host pauses, 0005 against this patch:
+
+  Pause    16-bit 0005  16-bit 0006  Packed 0005  Packed 0006
+  0.6 ms   21 / 19      0 / 0        0 / 0        0 / 0
+  1.0 ms   63 / 50      0 / 0        8 / 8        0 / 0
+  1.5 ms   145 / 50     0 / 0        127 / 50     0 / 0
+  2.0 ms   199 / 50     1 / 1        256 / 50     0 / 0
+  2.5 ms   -            52 / 50      -            0 / 0
+  3.0 ms   -            109 / 50     -            101 / 50
+
+No ADC FIFO overflows, no slow or missed M4 blocks, ADC rate
+20.001-20.004 MSPS. Captures in both modes match stock (same RMS level
+and DC offset, no missing codes). Host pauses of 3 to 45 s (kill -STOP
+on the reader) left at most one block unaccounted in either mode, with
+sending resumed at once. A 7-hour 16-bit soak at 20 MSPS (about 62
+million blocks, host idle) had no device-side errors; its one event was
+a single ~30 ms host pause, 65 blocks skipped and counted.
+
+At 24 MSPS packed the same stall test loses nothing up to 1.5 ms
+(2.0 ms: 12 / 4, 2.5 ms: 124 / 50, 3.0 ms: 274 / 50). That is an
+effective window of about 2.1 ms, 0.80 of the 20 MSPS one against the
+20/24 = 0.83 the faster blocks predict, with no ADC FIFO overflows or
+slow M4 blocks and every pause up to 1.5 ms caught up in full.
+
+Main-core code is 22.5 KiB, leaving 25.5 KiB below half B. The M0 stays
+at 12,204 of its 12,288 bytes: looking the slot up costs what computing
+it did.
+---
+ airspy_m0/airspy_m0.c           |  3 +--
+ airspy_m4/adchs.h               |  2 +-
+ airspy_m4/airspy_m4.c           | 48 ++++++++++++++++-----------------
+ common/LPC4370_M4_rom_to_ram.ld |  2 ++
+ common/airspy_stats.h           | 41 +++++++++++++++++++++-------
+ 5 files changed, 59 insertions(+), 37 deletions(-)
+
+diff --git a/airspy_m0/airspy_m0.c b/airspy_m0/airspy_m0.c
+index a5f1b1e..20c9b15 100644
+--- a/airspy_m0/airspy_m0.c
++++ b/airspy_m0/airspy_m0.c
+@@ -70,7 +70,6 @@ volatile airspy_mcore_t *set_packing = (airspy_mcore_t *)((&cm0_data_share)+2);
+ #define MASTER_TXEV_FLAG  ((uint32_t *) 0x40043130)
+ #define MASTER_TXEV_QUIT()  { *MASTER_TXEV_FLAG = 0x0; }
+ 
+-uint8_t* const usb_bulk_buffer = (uint8_t*)AIRSPY_RING_BASE; /* sample ring, see airspy_stats.h */
+ 
+ const char version_string[] = " " AIRSPY_FW_GIT_TAG " " AIRSPY_FW_CHECKIN_DATE;
+ 
+@@ -279,7 +278,7 @@ int main(void)
+       AIRSPY_SHARED_M0_LAST_SENT = seq;
+       AIRSPY_SHARED_M0_INFLIGHT = AIRSPY_INFLIGHT_VALID;
+       usb_transfer_schedule_block(&usb_endpoint_bulk_in,
+-                                  &usb_bulk_buffer[(seq & (slots - 1)) * AIRSPY_RING_STRIDE(ring)],
++                                  (void *)AIRSPY_SHARED_SLOT_TABLE[seq & (slots - 1)],
+                                   get_usb_buffer_length());
+     }
+   }
+diff --git a/airspy_m4/adchs.h b/airspy_m4/adchs.h
+index 97d3e7c..261bb7b 100644
+--- a/airspy_m4/adchs.h
++++ b/airspy_m4/adchs.h
+@@ -43,7 +43,7 @@ void dma_isr(void);
+   ADC DMA ring: stock layout, 32 KiB at 0x20004000 across two AHB SRAM banks
+   (0x20004000 and 0x20008000), so the DMA writes one bank while the M4
+   reads the other. The M4 moves each finished block to the send ring
+-  (AIRSPY_RING_BASE, airspy_stats.h).
++  (AIRSPY_RING_BASE and AIRSPY_RING2_BASE, airspy_stats.h).
+ */
+ #define USB_BULK_BUFFER_START (0x20004000)
+ 
+diff --git a/airspy_m4/airspy_m4.c b/airspy_m4/airspy_m4.c
+index 048696f..8ddf465 100644
+--- a/airspy_m4/airspy_m4.c
++++ b/airspy_m4/airspy_m4.c
+@@ -52,13 +52,8 @@
+ //#define DMA_ISR_DEBUG
+ 
+ #define USB_DATA_TRANSFER_SIZE_BYTE (ADCHS_DATA_TRANSFER_SIZE_BYTE)
+-#define USB_BULK_BUFFER_MASK ((AIRSPY_RING_SIZE) - 1) /* send ring */
+ #define DMA_RING_MASK ((ADCHS_DATA_BUFFER_SIZE_BYTE) - 1)
+ #define inc_mask_dma_offset(buff_offset, inc_value) ((buff_offset+inc_value) & DMA_RING_MASK)
+-#define get_usb_buffer_offset() (usb_bulk_buffer_offset[0])
+-#define set_usb_buffer_offset(val) (usb_bulk_buffer_offset[0] = val)
+-/* Manage round robin after increment with USB_BULK_BUFFER_MASK */
+-#define inc_mask_usb_buffer_offset(buff_offset, inc_value) ((buff_offset+inc_value) & USB_BULK_BUFFER_MASK)
+ 
+ volatile uint32_t usb_bulk_buffer_offset_uint32_m4;
+ volatile uint32_t *usb_bulk_buffer_offset_m4 = &usb_bulk_buffer_offset_uint32_m4;
+@@ -88,8 +83,8 @@ volatile uint32_t *last_offset_m0 = ((&cm4_data_share)+2);
+ /* Streaming/ADC counters shared with the M0 core (see airspy_stats.h) */
+ #define shared_stats AIRSPY_SHARED_STATS
+ static uint32_t usb_publish_seq = 0;
++static uint32_t send_slot_mask = 0;  /* send-ring slots - 1, for the current mode */
+ 
+-uint8_t* const usb_bulk_buffer = (uint8_t*)AIRSPY_RING_BASE;      /* send ring (USB) */
+ uint8_t* const adchs_dma_ring = (uint8_t*)ADCHS_DATA_BUFFER;       /* ADC DMA ring */
+ uint32_t* const stage_buffer = (uint32_t*)AIRSPY_STAGE_BASE;        /* see airspy_stats.h */
+ 
+@@ -194,10 +189,15 @@ static void copy_block(const uint32_t *src, uint32_t *dst, uint32_t words)
+   }
+ }
+ 
+-/* Block n is in send-ring slot n mod slots: the slot counts must be powers of two */
++/*
++  Block n is in send-ring slot n mod slots, and the slots alternate between
++  the ring's two halves: each half must hold a whole number of slots, the
++  slot count must be a power of two, and the slot table must hold them all.
++*/
+ #define RING_SLOTS_OK(stride) \
+-  ((AIRSPY_RING_SIZE % (stride)) == 0 && \
+-   ((AIRSPY_RING_SIZE / (stride)) & (AIRSPY_RING_SIZE / (stride) - 1)) == 0)
++  ((AIRSPY_RING_HALF % (stride)) == 0 && \
++   ((AIRSPY_RING_SIZE / (stride)) & (AIRSPY_RING_SIZE / (stride) - 1)) == 0 && \
++   (AIRSPY_RING_SIZE / (stride)) <= AIRSPY_SLOT_TABLE_MAX)
+ typedef char ring_slots_check[(RING_SLOTS_OK(0x2000) && RING_SLOTS_OK(USB_DATA_TRANSFER_SIZE_BYTE)) ? 1 : -1];
+ 
+ static __inline__ void clr_usb_buffer_offset(void)
+@@ -207,17 +207,20 @@ static __inline__ void clr_usb_buffer_offset(void)
+     interrupt points at the 16 KiB half the DMA just finished; packed, at
+     the 8 KiB block before the one just finished, which lies in the other
+     AHB bank from the one the DMA is writing.
+-    Send side (usb_bulk_buffer_offset): block n goes to slot (n mod
+-    slots), which is how the M0 finds it from its sequence number alone.
+-    Start at the slot of the last block published, so the next one lands
+-    in the slot after. Also tell the M0 the send ring's geometry for this
+-    mode.
++    Send side: block n goes to slot (n mod slots), which is how the M0
++    finds it from its sequence number alone. Lay out the slots for this
++    mode, alternating between the ring's two halves, and tell the M0.
+   */
+   uint32_t stride = use_packing ? 0x2000 : USB_DATA_TRANSFER_SIZE_BYTE;
+   uint32_t slots = AIRSPY_RING_SIZE / stride;
++  uint32_t i;
+ 
+   usb_bulk_buffer_offset_m4[0] = ADCHS_DATA_TRANSFER_SIZE_BYTE;
+-  usb_bulk_buffer_offset[0] = (usb_publish_seq & (slots - 1)) * stride;
++  for(i = 0; i < slots; i++)
++  {
++    AIRSPY_SHARED_SLOT_TABLE[i] = ((i & 1) ? AIRSPY_RING2_BASE : AIRSPY_RING_BASE) + (i >> 1) * stride;
++  }
++  send_slot_mask = slots - 1;
+   AIRSPY_SHARED_RING = AIRSPY_RING_WORD(stride, slots);
+   
+   /* Nothing to move until the DMA finishes its first block */
+@@ -311,12 +314,11 @@ static uint8_t adc_crs_select(void)
+ }
+ 
+ /*
+-  Hand a block to the M0 (USB) core: the block at this offset of the send
+-  ring, which is slot (usb_publish_seq + 1) mod slots, becomes the newest.
++  Hand a block to the M0 (USB) core: the block in send-ring slot
++  (usb_publish_seq + 1) mod slots becomes the newest.
+ */
+-static __inline__ void publish_usb_block(uint32_t offset)
++static __inline__ void publish_usb_block(void)
+ {
+-  set_usb_buffer_offset(offset);
+   usb_publish_seq++;
+   AIRSPY_SHARED_PUBLISH = usb_publish_seq;
+   shared_stats->published_blocks++;
+@@ -727,20 +729,18 @@ int main(void)
+     uint32_t offset = get_usb_buffer_offset_m4();
+     if(offset != last_offset_m4)
+     {
+-      uint32_t dst;
++      uint32_t *dst = (uint32_t *)AIRSPY_SHARED_SLOT_TABLE[(usb_publish_seq + 1) & send_slot_mask];
+       uint32_t words;
+       uint32_t dma_before = shared_stats->dma_blocks;
+ 
+       if(use_packing)
+       {
+         /* Thanks to Pierre HB9FUF for the initial packing proof-of-concept */
+-        dst = inc_mask_usb_buffer_offset(get_usb_buffer_offset(), 0x2000);
+         pack((uint32_t*)&adchs_dma_ring[offset], stage_buffer, 0x1000);
+         words = 0x1800 / 4;
+       }
+       else
+       {
+-        dst = inc_mask_usb_buffer_offset(get_usb_buffer_offset(), USB_DATA_TRANSFER_SIZE_BYTE);
+         copy_block((const uint32_t*)&adchs_dma_ring[offset], stage_buffer,
+                    USB_DATA_TRANSFER_SIZE_BYTE / 4);
+         words = USB_DATA_TRANSFER_SIZE_BYTE / 4;
+@@ -748,11 +748,11 @@ int main(void)
+       /* Did the DMA finish another block while we were reading this one? */
+       if(shared_stats->dma_blocks != dma_before)
+         shared_stats->m4_slow_blocks++;
+-      copy_block(stage_buffer, (uint32_t*)&usb_bulk_buffer[dst], words);
++      copy_block(stage_buffer, dst, words);
+       /* Unless the stream restarted while we were at it */
+       if(gen == stream_gen)
+       {
+-        publish_usb_block(dst);
++        publish_usb_block();
+         signal_sev();
+         last_offset_m4 = offset;
+       }
+diff --git a/common/LPC4370_M4_rom_to_ram.ld b/common/LPC4370_M4_rom_to_ram.ld
+index 053678e..e55d321 100644
+--- a/common/LPC4370_M4_rom_to_ram.ld
++++ b/common/LPC4370_M4_rom_to_ram.ld
+@@ -70,3 +70,5 @@ ASSERT(__StackTop >= 0x10091000 + 2048, "M4 stack too close to the sample ring")
+ 
+ /* Staging buffer (AIRSPY_STAGE_BASE): the top 16 KiB of ram_local1, above the M4's code */
+ ASSERT(_etext_ram <= 0x1001C000, "M4 code overlaps the staging buffer at 0x1001C000")
++/* Half B of the send ring (AIRSPY_RING2_BASE) takes 0x1000C000 to 0x1001BFFF */
++ASSERT(_etext_ram <= 0x1000C000, "M4 code overlaps the send ring's half B at 0x1000C000")
+diff --git a/common/airspy_stats.h b/common/airspy_stats.h
+index e3bf586..3d469b7 100644
+--- a/common/airspy_stats.h
++++ b/common/airspy_stats.h
+@@ -54,10 +54,18 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+ 
+ /*
+  * Send ring: the M4 copies (or, in packed mode, packs) each block the ADC
+- * DMA finishes into it, and the USB controller sends from it. 64 KiB in
+- * the 72 KiB local SRAM bank, whose first 4 KiB hold the M4's data and
+- * whose last 4 KiB hold the M4 stack (and the 32 bytes the ROM's IAP calls
+- * use).
++ * DMA finishes into it, and the USB controller sends from it. 128 KiB in
++ * two 64 KiB halves, one in each local SRAM bank:
++ *  - half A in the 72 KiB bank, whose first 4 KiB hold the M4's data and
++ *    whose last 4 KiB hold the M4 stack (and the 32 bytes the ROM's IAP
++ *    calls use);
++ *  - half B in the 128 KiB bank, between the M4's code and the staging
++ *    buffer.
++ * Slots alternate between the halves (even slots in A, odd ones in B), so
++ * the block USB is sending and the one the M4 is writing are normally in
++ * different banks. Half B shares its bank with the M4's instruction
++ * fetches; with the whole ring there, the M4 still kept up and nothing
++ * overflowed, only USB catch-up after a stall got a little slower.
+  * The ADC DMA itself keeps the stock 32 KiB ring at 0x20004000, which spans
+  * two AHB SRAM banks: the DMA writes one while the other is read. USB never
+  * touches the DMA ring: when it read the bank the DMA was writing, the
+@@ -66,14 +74,26 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+  * Block n lives in slot (n mod slots), so the slot count must be a power
+  * of two; the ring word holds the stride in 16 bits.
+  */
+-#define AIRSPY_RING_BASE (0x10081000UL)
+-#define AIRSPY_RING_SIZE (0x10000)
++#define AIRSPY_RING_BASE  (0x10081000UL)  /* half A: even slots */
++#define AIRSPY_RING2_BASE (0x1000C000UL)  /* half B: odd slots */
++#define AIRSPY_RING_HALF  (0x10000)
++#define AIRSPY_RING_SIZE  (2 * AIRSPY_RING_HALF)
++
++/*
++ * Slot table: start address of each send-ring slot for the current mode,
++ * written by the M4 at each ADC start (8 slots unpacked, 16 packed). The
++ * M0 sends block n from AIRSPY_SHARED_SLOT_TABLE[n mod slots].
++ */
++#define AIRSPY_SLOT_TABLE_WORD_OFFSET (48)
++#define AIRSPY_SLOT_TABLE_MAX         (16)
++#define AIRSPY_SHARED_SLOT_TABLE \
++  ((volatile uint32_t *)((&cm4_data_share) + AIRSPY_SLOT_TABLE_WORD_OFFSET))
+ 
+ /*
+  * Staging buffer, 16 KiB at the top of the 128 KiB local SRAM bank that
+- * holds the M4's code. No other bus master uses that bank, so the M4 reads
+- * a finished block out of the DMA ring into it at full speed, and only
+- * then copies it to the send ring, where USB may hold it up.
++ * holds the M4's code. The DMA never touches that bank, so the M4 reads a
++ * finished block out of the DMA ring into it quickly, and only then copies
++ * it to the send ring, where USB may hold it up.
+  */
+ #define AIRSPY_STAGE_BASE (0x1001C000UL)
+ #define AIRSPY_STAGE_SIZE (0x4000)
+@@ -271,7 +291,8 @@ typedef char airspy_stats_overlap_check[
+ typedef char airspy_stats_order_check[
+   ((AIRSPY_M0_INFLIGHT_WORD_OFFSET < AIRSPY_M0_HEARTBEAT_WORD_OFFSET) &&
+    (AIRSPY_TEST_WORD_OFFSET < AIRSPY_RING_WORD_OFFSET) &&
+-   (AIRSPY_RING_WORD_OFFSET < AIRSPY_RETAINED_WORD_OFFSET)) ? 1 : -1];
++   (AIRSPY_RING_WORD_OFFSET < AIRSPY_SLOT_TABLE_WORD_OFFSET) &&
++   (AIRSPY_SLOT_TABLE_WORD_OFFSET + AIRSPY_SLOT_TABLE_MAX <= AIRSPY_RETAINED_WORD_OFFSET)) ? 1 : -1];
+ typedef char airspy_stats_page_check[
+   ((AIRSPY_RETAINED_WORD_OFFSET * 4 + sizeof(airspy_retained_t)) <= 1024) ? 1 : -1];
+ 
+-- 
+2.43.0
+

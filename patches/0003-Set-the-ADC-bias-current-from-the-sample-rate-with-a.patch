@@ -1,0 +1,332 @@
+From 2947fa7931d15b8839346712db822d1603a66862 Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Wed, 9 Dec 2026 23:35:31 -0500
+Subject: [PATCH 3/7] Set the ADC bias current from the sample rate, with a
+ host override
+
+The HSADC's POWER_CONTROL.CRS field sets the ADC bias current, which
+limits how fast it can convert. Stock firmware always uses 0, which
+NXP's LabTool firmware for the same chip uses only up to 20 MSPS; the
+Airspy R2's 24 MSPS alternate rate (12 MSPS IQ) runs above that.
+
+- Auto (default): the M4 picks CRS from the ADC clock at each ADC start,
+  with LabTool's table: 0 up to 20 MSPS, 1 up to 30, 2 up to 50, 3 up
+  to 65, 4 up to 80. ADC_SPEED (DGEC) follows it as LabTool sets it.
+  Stock rates up to 20 MSPS keep CRS 0, so they behave as before; only
+  24 MSPS changes (to CRS 1).
+- New vendor request AIRSPY_SET_ADC_CRS (29), wIndex = 0..4 to force a
+  value or 0xFF for auto. The M0 only stores it; it applies at the next
+  ADC start, so streaming has to (re)start. Lets the host A/B test
+  settings without reflashing. Resets to auto at power-up.
+- The ADC clock comes from the rate table (IF frequency x 4, the rule
+  the M0 already uses to look rates up by value).
+- Stats version 3: the reply grows to 80 bytes with adc_crs_request,
+  adc_crs_active (CRS used at the last start, plus a forced flag) and
+  adc_rate_hz. Hosts asking for 64 bytes still get the version 2
+  layout. The M0 bookkeeping words move up past the larger struct.
+
+M0 cost: one small request handler (about 60 bytes of code).
+---
+ airspy_m0/airspy_usb_req.c | 22 ++++++++++++++++++
+ airspy_m4/adchs.c          | 20 ++++++++++++-----
+ airspy_m4/adchs.h          |  2 +-
+ airspy_m4/airspy_m4.c      | 46 +++++++++++++++++++++++++++++++++++++-
+ common/airspy_commands.h   |  5 +++--
+ common/airspy_stats.h      | 38 ++++++++++++++++++++++++++-----
+ 6 files changed, 118 insertions(+), 15 deletions(-)
+
+diff --git a/airspy_m0/airspy_usb_req.c b/airspy_m0/airspy_usb_req.c
+index b6539d9..771ae47 100644
+--- a/airspy_m0/airspy_usb_req.c
++++ b/airspy_m0/airspy_usb_req.c
+@@ -919,6 +919,27 @@ usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
+   return USB_REQUEST_STATUS_OK;
+ }
+ 
++/*
++  AIRSPY_SET_ADC_CRS: ADC bias current, wIndex = 0..AIRSPY_ADC_CRS_MAX or
++  AIRSPY_ADC_CRS_AUTO (see airspy_stats.h). Only stored here: the M4 reads it
++  at the next ADC start, so it applies when streaming (re)starts.
++*/
++usb_request_status_t usb_vendor_request_set_adc_crs(
++usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
++{
++  if (stage == USB_TRANSFER_STAGE_SETUP)
++  {
++    if((endpoint->setup.index > AIRSPY_ADC_CRS_MAX) &&
++       (endpoint->setup.index != AIRSPY_ADC_CRS_AUTO))
++    {
++      return USB_REQUEST_STATUS_STALL;
++    }
++    AIRSPY_SHARED_STATS->adc_crs_request = endpoint->setup.index;
++    usb_transfer_schedule_ack(endpoint->in);
++  }
++  return USB_REQUEST_STATUS_OK;
++}
++
+ /* ID 1 to X corresponds to user endpoint->setup.request */
+ usb_request_handler_fn vendor_request_handler[AIRSPY_CMD_MAX+1];
+ 
+@@ -976,6 +997,7 @@ void airspy_usb_req_init(void)
+   vendor_request_handler[AIRSPY_SPIFLASH_ERASE_SECTOR] = usb_vendor_request_erase_sector_spiflash;
+ 
+   vendor_request_handler[AIRSPY_GET_STATS] = usb_vendor_request_get_stats;
++  vendor_request_handler[AIRSPY_SET_ADC_CRS] = usb_vendor_request_set_adc_crs;
+ }
+ 
+ usb_request_status_t usb_vendor_request(usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
+diff --git a/airspy_m4/adchs.c b/airspy_m4/adchs.c
+index 1e3ac26..fd7f8cc 100644
+--- a/airspy_m4/adchs.c
++++ b/airspy_m4/adchs.c
+@@ -156,10 +156,20 @@ void ADCHS_deinit(void)
+   LPC_ADCHS->POWER_CONTROL = 0x0;
+ }
+ 
+-/* Initialized ADCHS for freq between 0 to less than 30MSPS */
+-void ADCHS_init(void)
++/*
++  Initialize the ADCHS. crs is the ADC bias current (POWER_CONTROL.CRS, see
++  AIRSPY_ADC_CRS_MAX in airspy_stats.h). ADC_SPEED (DGECx) follows it the way
++  NXP's LabTool firmware sets it: all 0xF for CRS 3, all 0xE for CRS 4,
++  0 otherwise.
++*/
++void ADCHS_init(uint8_t crs)
+ {
+   uint32_t i;
++  uint32_t dgec;
++
++  if(crs > AIRSPY_ADC_CRS_MAX)
++    crs = 0;
++  dgec = (crs == 3) ? 0x00FFFFFF : ((crs == 4) ? 0x00EEEEEE : 0);
+ 
+   ADCHS_init_stop();
+ 
+@@ -170,15 +180,15 @@ void ADCHS_init(void)
+   ( 0x0  << 5 ) |
+   ( 0x90 << 6 );
+ 
+-  /* Configure and Enable ADCHS for fADC less than 30MS/s */
++  /* Configure and Enable ADCHS with the requested bias current */
+   LPC_ADCHS->POWER_CONTROL =
+-  0 |
++  ((uint32_t)crs << 0) | /* CRS: bias current */
+   (0x1 << 4)   |
+   (0x1 << 10)  |
+   (0 << 16)    |
+   (1 << 17)    |
+   (1 << 18);
+-  LPC_ADCHS->ADC_SPEED = 0x0;
++  LPC_ADCHS->ADC_SPEED = dgec;
+ 
+   LPC_ADCHS->FLUSH = 1;
+ 
+diff --git a/airspy_m4/adchs.h b/airspy_m4/adchs.h
+index 5dadd0b..5cb7b69 100644
+--- a/airspy_m4/adchs.h
++++ b/airspy_m4/adchs.h
+@@ -30,7 +30,7 @@ extern "C"
+ #include "airspy_commands.h"
+ 
+ void ADCHS_deinit(void);
+-void ADCHS_init(void);
++void ADCHS_init(uint8_t crs);
+ void ADCHS_DMA_init(uint32_t dest_addr, uint8_t packed);
+ void ADCHS_desc_init(uint8_t chan_num);
+ void ADCHS_stop(uint8_t conf_num);
+diff --git a/airspy_m4/airspy_m4.c b/airspy_m4/airspy_m4.c
+index 0403338..03317d7 100644
+--- a/airspy_m4/airspy_m4.c
++++ b/airspy_m4/airspy_m4.c
+@@ -211,6 +211,8 @@ static void stats_clear(void)
+   }
+   shared_stats->version = AIRSPY_STATS_VERSION;
+   shared_stats->size = sizeof(airspy_stats_t);
++  shared_stats->adc_crs_request = AIRSPY_ADC_CRS_AUTO;
++  shared_stats->adc_crs_active = AIRSPY_ADC_CRS_NONE;
+ 
+   usb_publish_seq = 0;
+   AIRSPY_SHARED_PUBLISH = 0;
+@@ -230,6 +232,45 @@ static void stats_update_mode(void)
+   shared_stats->usb_block_bytes = *usb_bulk_buffer_length;
+ }
+ 
++/*
++  ADC clock for a sample rate configuration. Every configuration sets the
++  R820T IF to a quarter of the ADC clock (the M0 relies on the same rule to
++  look rates up by value), so the table already holds it.
++*/
++static void adc_rate_update(const airspy_m0_m4_conf_t *conf)
++{
++  shared_stats->adc_rate_hz = conf->airspy_m0_conf.r820t_if_freq * 4;
++}
++
++/* ADC bias current for an ADC clock, as NXP's LabTool firmware chooses it */
++static uint8_t adc_crs_for_rate(uint32_t rate_hz)
++{
++  if(rate_hz <= 20000000)
++    return 0;
++  if(rate_hz <= 30000000)
++    return 1;
++  if(rate_hz <= 50000000)
++    return 2;
++  if(rate_hz <= 65000000)
++    return 3;
++  return 4;
++}
++
++/* Bias current for the next ADC start: the host's fixed choice, or auto */
++static uint8_t adc_crs_select(void)
++{
++  uint32_t request = shared_stats->adc_crs_request;
++
++  if(request <= AIRSPY_ADC_CRS_MAX)
++  {
++    shared_stats->adc_crs_active = request | AIRSPY_ADC_CRS_FORCED;
++    return (uint8_t)request;
++  }
++  request = adc_crs_for_rate(shared_stats->adc_rate_hz);
++  shared_stats->adc_crs_active = request;
++  return (uint8_t)request;
++}
++
+ /*
+   Hand a block to the M0 (USB) core.
+   Same as set_usb_buffer_offset(), plus a publish word carrying a block
+@@ -357,7 +398,7 @@ void adchs_start(uint8_t chan_num)
+   clr_usb_buffer_offset();
+   shared_stats->stream_starts++;
+ 
+-  ADCHS_init();
++  ADCHS_init(adc_crs_select());
+   ADCHS_desc_init(chan_num);
+   ADCHS_DMA_init((uint32_t)ADCHS_DATA_BUFFER, use_packing);
+ 
+@@ -485,9 +526,11 @@ void m0core_isr(void)
+     {
+       adchs_conf = adchs_conf & (~AIRSPY_SAMPLERATE_CONF_ALT);
+       sys_clock_samplerate(&airspy_conf->airspy_m0_m4_alt_conf[adchs_conf].airspy_m4_conf);
++      adc_rate_update(&airspy_conf->airspy_m0_m4_alt_conf[adchs_conf]);
+     }else
+     {
+       sys_clock_samplerate(&airspy_conf->airspy_m0_m4_conf[adchs_conf].airspy_m4_conf);
++      adc_rate_update(&airspy_conf->airspy_m0_m4_conf[adchs_conf]);
+     }
+     ack_samplerate();
+   }
+@@ -582,6 +625,7 @@ int main(void)
+ 
+   /* Shared RAM is not cleared at power-up: zero the counters before use */
+   stats_clear();
++  adc_rate_update(&airspy_conf->airspy_m0_m4_conf[AIRSPY_SAMPLERATE_DEFAULT_CONF]);
+   clr_usb_buffer_offset();
+ 
+   nvic_enable_irq(NVIC_DMA_IRQ);
+diff --git a/common/airspy_commands.h b/common/airspy_commands.h
+index 699d355..2f3f3fd 100644
+--- a/common/airspy_commands.h
++++ b/common/airspy_commands.h
+@@ -36,7 +36,7 @@ typedef enum
+ } receiver_mode_t;
+ 
+ // Commands (usb vendor request) shared between Firmware and Host.
+-#define AIRSPY_CMD_MAX (28)
++#define AIRSPY_CMD_MAX (29)
+ typedef enum
+ {
+   AIRSPY_INVALID                    = 0 ,
+@@ -67,7 +67,8 @@ typedef enum
+   AIRSPY_GET_SAMPLERATES            = 25,
+   AIRSPY_SET_PACKING                = 26,
+   AIRSPY_SPIFLASH_ERASE_SECTOR      = 27, /* Keep 27: host tools depend on it */
+-  AIRSPY_GET_STATS                  = 28  /* Returns airspy_stats_t (see airspy_stats.h) */
++  AIRSPY_GET_STATS                  = 28, /* Returns airspy_stats_t (see airspy_stats.h) */
++  AIRSPY_SET_ADC_CRS                = 29  /* wIndex = ADC bias current 0..4 or 0xFF auto (see airspy_stats.h) */
+ } airspy_vendor_request;
+ 
+ typedef enum
+diff --git a/common/airspy_stats.h b/common/airspy_stats.h
+index b24c6ab..5e6dfd8 100644
+--- a/common/airspy_stats.h
++++ b/common/airspy_stats.h
+@@ -58,13 +58,16 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+ 
+ /*
+  * Counters, returned as-is by the AIRSPY_GET_STATS vendor request
+- * (device to host, 64 bytes, little-endian).
++ * (device to host, little-endian; 64 bytes up to version 2, 80 from 3).
++ * The reply is cut to the host's wLength, so a host that asks for 64 bytes
++ * still gets the version 2 layout.
+  * Each field has a single writer core, noted below. All counters are
+  * free-running and wrap at 2^32: the host works with differences between
+  * two reads. Fields are updated while being read, so one reply can mix
+  * values from slightly different moments.
+  */
+-#define AIRSPY_STATS_VERSION (2) /* 2: reserved field became adc_hot_blocks */
++#define AIRSPY_STATS_VERSION (3) /* 2: reserved field became adc_hot_blocks
++                                     3: ADC bias current (CRS) and ADC rate */
+ 
+ /*
+  * "Hot" threshold for adc_hot_blocks, in ADC codes from mid-scale (2048).
+@@ -78,6 +81,20 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+ #define AIRSPY_STATS_FLAG_STREAMING (1UL << 0)
+ #define AIRSPY_STATS_FLAG_PACKING   (1UL << 1)
+ 
++/*
++ * ADC bias current: the CRS field of the HSADC POWER_CONTROL register.
++ * More current lets the ADC run faster. NXP's LabTool firmware for the same
++ * chip uses 0 up to 20 MSPS, 1 up to 30, 2 up to 50, 3 up to 65 and 4 up
++ * to 80 MSPS; stock Airspy firmware always uses 0, even at 24 MSPS.
++ * AIRSPY_SET_ADC_CRS (wIndex) picks a fixed value 0..AIRSPY_ADC_CRS_MAX, or
++ * AIRSPY_ADC_CRS_AUTO to follow the table above. The M4 applies it at the
++ * next ADC start, so it takes effect when streaming (re)starts.
++ */
++#define AIRSPY_ADC_CRS_MAX  (4)
++#define AIRSPY_ADC_CRS_AUTO (0xFF)          /* adc_crs_request: follow the sample rate */
++#define AIRSPY_ADC_CRS_NONE (0xFF)          /* adc_crs_active: ADC not started since boot */
++#define AIRSPY_ADC_CRS_FORCED (1UL << 8)    /* adc_crs_active: value came from AIRSPY_SET_ADC_CRS */
++
+ typedef struct
+ {
+   uint16_t version;           /* M4: AIRSPY_STATS_VERSION */
+@@ -97,6 +114,12 @@ typedef struct
+   uint32_t adc_dscr_error;    /* M4: DMA blocks with an ADC descriptor error */
+   uint32_t dma_error;         /* M4: GPDMA channel errors */
+   uint32_t adc_hot_blocks;    /* M4: DMA blocks with >= 1 sample past +/-AIRSPY_ADC_HOT_DELTA (v2) */
++  /* Version 3 */
++  uint32_t adc_crs_request;   /* M0: 0..AIRSPY_ADC_CRS_MAX or AIRSPY_ADC_CRS_AUTO (M4 sets AUTO at boot) */
++  uint32_t adc_crs_active;    /* M4: bits 7..0 CRS used at the last ADC start (or AIRSPY_ADC_CRS_NONE),
++                                     plus AIRSPY_ADC_CRS_FORCED */
++  uint32_t adc_rate_hz;       /* M4: ADC clock for the selected sample rate */
++  uint32_t reserved;          /* 0 */
+ } airspy_stats_t;
+ 
+ #define AIRSPY_SHARED_STATS \
+@@ -110,8 +133,8 @@ typedef struct
+  * Written by the M0, except at ADC start where the M4 resets them while the
+  * M0 is blocked waiting for the start command to be acknowledged.
+  */
+-#define AIRSPY_M0_LAST_SENT_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 16)
+-#define AIRSPY_M0_INFLIGHT_WORD_OFFSET  (AIRSPY_STATS_WORD_OFFSET + 17)
++#define AIRSPY_M0_LAST_SENT_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 20)
++#define AIRSPY_M0_INFLIGHT_WORD_OFFSET  (AIRSPY_STATS_WORD_OFFSET + 21)
+ 
+ #define AIRSPY_SHARED_M0_LAST_SENT \
+   (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_M0_LAST_SENT_WORD_OFFSET)))
+@@ -120,8 +143,11 @@ typedef struct
+ 
+ #define AIRSPY_INFLIGHT_VALID (1UL << 16)
+ 
+-/* Compile-time checks: 64-byte reply, and everything fits in the 1 KiB page */
+-typedef char airspy_stats_size_check[(sizeof(airspy_stats_t) == 64) ? 1 : -1];
++/* Compile-time checks: 80-byte reply, no overlap, everything fits in the 1 KiB page */
++typedef char airspy_stats_size_check[(sizeof(airspy_stats_t) == 80) ? 1 : -1];
++typedef char airspy_stats_overlap_check[
++  ((AIRSPY_STATS_WORD_OFFSET * 4 + sizeof(airspy_stats_t)) <=
++   (AIRSPY_M0_LAST_SENT_WORD_OFFSET * 4)) ? 1 : -1];
+ typedef char airspy_stats_page_check[
+   (((AIRSPY_M0_INFLIGHT_WORD_OFFSET + 1) * 4) <= 1024) ? 1 : -1];
+ 
+-- 
+2.43.0
+

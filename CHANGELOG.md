@@ -1,0 +1,39 @@
+# Changelog
+
+## v1.0.0 (2026-12-11)
+
+First release. Seven patches on airspyone_firmware `cf1a374`.
+
+### Added
+
+- `AIRSPY_GET_STATS` (vendor request 28): streaming and ADC health
+  counters, read by `tools/airspy_stats` (0001).
+- `hot` counter from the ADC's window comparator: blocks with a sample
+  past -3 dBFS (0002).
+- ADC bias current (CRS) picked from the sample rate, CRS 1 at 24 MSPS;
+  `AIRSPY_SET_ADC_CRS` (vendor request 29) to override it (0003).
+- Watchdog on both cores, reset history kept through a reset, boot-loop
+  guard, and `AIRSPY_TEST_CRASH` (vendor request 30) to test it (0004).
+- 64 KiB send ring with in-order catch-up after a USB stall, 32-bit block
+  sequence numbers, and the `m4_slow_blocks` counter (0005).
+- Send ring doubled to 128 KiB across both local SRAM banks, with a slot
+  table in the shared page (0006).
+- Tools: `airspy_stats`, `airspy_stall`, `long_stall_test.sh`,
+  `crs_ab.sh`, `adc_compare.py`, `adc_headroom.py`, `ram_map.py`,
+  `seqsim.c`, and `build-airspy-fw.sh` to build in Docker.
+
+### Fixed during development
+
+- The ADC's start-up flags made the range, descriptor and `hot` counters
+  read 1 per stream start on a healthy device; the first DMA block after
+  a start is now left out of them (0007).
+- An overnight soak found that 16-bit block sequence numbers undercounted
+  stalls longer than 32,767 blocks and could leave the USB core idle
+  afterwards. 0005 uses 32-bit sequence numbers.
+- The first watchdog read the chip's own reset flags to recognise a
+  watchdog reset; on the LPC43xx they read 0 after one. 0004 uses a flag
+  in RAM instead.
+- Two send-ring layouts overflowed the ADC's FIFO on hardware (USB reading
+  the bank the DMA was writing, and DMA descriptors in a bank USB reads
+  flat out). 0005 keeps USB off the DMA ring and the descriptors in the
+  ADC's reserved RAM.

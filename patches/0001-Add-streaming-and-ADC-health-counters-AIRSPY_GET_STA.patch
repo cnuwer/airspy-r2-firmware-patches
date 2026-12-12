@@ -1,0 +1,575 @@
+From c5c7c9cd514c8fdaf43658b9710f73eccfc04e2e Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Wed, 9 Dec 2026 16:17:42 -0500
+Subject: [PATCH 1/7] Add streaming and ADC health counters (AIRSPY_GET_STATS)
+
+Count what happens to every sample block between the ADC and USB, and
+expose the counters through a new read-only vendor request (28) so they
+can be polled while another program (e.g. airspy_adsb) is streaming.
+
+M4:
+- Each block handed to the USB core now also gets a 16-bit sequence
+  number, published together with its offset in one 32-bit word.
+- Count DMA blocks, published blocks and stream starts.
+- Read and clear the ADCHS sticky flags once per DMA block: blocks with
+  over-range / under-range samples (clipping), ADC FIFO overflows and
+  descriptor errors.
+- Clear and count GPDMA channel 0 errors. The error interrupt is enabled
+  but was only cleared in DMA_ISR_DEBUG builds.
+
+M0:
+- Count sent blocks and published blocks that were never sent.
+- On bulk IN completion, count blocks still in flight when the next one
+  was published (late) or two blocks later (overrun, data overwritten).
+- AIRSPY_GET_STATS returns the 64-byte airspy_stats_t straight from the
+  shared page.
+
+All counters live in the M4->M0 shared page (cm4_data_share) because the
+M0 image has very little free RAM left. Streaming behaviour is unchanged.
+---
+ airspy_m0/airspy_m0.c      |  31 +++++++++-
+ airspy_m0/airspy_usb_req.c |  26 ++++++++
+ airspy_m0/usb_endpoint.c   |  34 +++++++++-
+ airspy_m0/usb_endpoint.h   |   3 +
+ airspy_m4/airspy_m4.c      | 118 ++++++++++++++++++++++++++++++++++-
+ common/airspy_commands.h   |   5 +-
+ common/airspy_stats.h      | 123 +++++++++++++++++++++++++++++++++++++
+ 7 files changed, 334 insertions(+), 6 deletions(-)
+ create mode 100644 common/airspy_stats.h
+
+diff --git a/airspy_m0/airspy_m0.c b/airspy_m0/airspy_m0.c
+index d07dbda..89867f8 100644
+--- a/airspy_m0/airspy_m0.c
++++ b/airspy_m0/airspy_m0.c
+@@ -49,6 +49,7 @@
+ #include "airspy_commands.h"
+ #include "airspy_rx.h"
+ #include "r820t.h"
++#include "airspy_stats.h"
+ #include "airspy_m0.hdr"
+ 
+ extern uint32_t cm4_data_share; /* defined in linker script */
+@@ -233,11 +234,39 @@ int main(void)
+   {
+     signal_wfe();
+ 
+-    uint32_t offset = get_usb_buffer_offset();
++    /* One 32-bit read gives the offset and sequence number of the same block */
++    uint32_t publish = AIRSPY_SHARED_PUBLISH;
++    uint32_t offset = AIRSPY_PUBLISH_OFFSET(publish);
+     uint32_t length = get_usb_buffer_length();
+ 
+     if(offset != *last_offset_m0)
+     {
++      /*
++        Streaming counters (see airspy_stats.h). delta is 0 for the priming
++        block sent right after a start, which is not a new block.
++      */
++      uint16_t seq = AIRSPY_PUBLISH_SEQ(publish);
++      int16_t delta = (int16_t)(seq - (uint16_t)AIRSPY_SHARED_M0_LAST_SENT);
++      uint32_t inflight = 0;
++
++      if(delta > 0)
++      {
++        AIRSPY_SHARED_STATS->sent_blocks++;
++        AIRSPY_SHARED_STATS->skipped_blocks += (uint32_t)(delta - 1);
++        AIRSPY_SHARED_M0_LAST_SENT = seq;
++        inflight = AIRSPY_INFLIGHT_VALID | seq;
++      }
++
++      /*
++        Wait for the previous bulk transfer to finish (the queue holds one
++        transfer, so usb_transfer_schedule_block() would wait here anyway),
++        then record which block goes out so its completion can be checked.
++      */
++      while(usb_bulk_in_busy())
++      {
++      }
++      AIRSPY_SHARED_M0_INFLIGHT = inflight;
++
+       usb_transfer_schedule_block(&usb_endpoint_bulk_in, &usb_bulk_buffer[offset], length);
+       *last_offset_m0 = offset;
+     }
+diff --git a/airspy_m0/airspy_usb_req.c b/airspy_m0/airspy_usb_req.c
+index 83b5afa..b6539d9 100644
+--- a/airspy_m0/airspy_usb_req.c
++++ b/airspy_m0/airspy_usb_req.c
+@@ -43,6 +43,7 @@
+ #include "airspy_usb_req.h"
+ 
+ #include "airspy_m0.h"
++#include "airspy_stats.h"
+ #include "airspy_commands.h"
+ #include "airspy_rx.h"
+ #include "r820t.h"
+@@ -895,6 +896,29 @@ usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
+   return USB_REQUEST_STATUS_OK;
+ }
+ 
++/*
++  AIRSPY_GET_STATS: return the streaming/ADC counters (airspy_stats.h).
++  Read only, so it is safe to call while another program is streaming.
++  The counters are sent straight from the shared page to save M0 RAM.
++*/
++usb_request_status_t usb_vendor_request_get_stats(
++usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
++{
++  uint32_t length;
++
++  if (stage == USB_TRANSFER_STAGE_SETUP)
++  {
++    length = endpoint->setup.length;
++    if(length > sizeof(airspy_stats_t))
++    {
++      length = sizeof(airspy_stats_t);
++    }
++    usb_transfer_schedule_block(endpoint->in, (void *)AIRSPY_SHARED_STATS, length);
++    usb_transfer_schedule_ack(endpoint->out);
++  }
++  return USB_REQUEST_STATUS_OK;
++}
++
+ /* ID 1 to X corresponds to user endpoint->setup.request */
+ usb_request_handler_fn vendor_request_handler[AIRSPY_CMD_MAX+1];
+ 
+@@ -950,6 +974,8 @@ void airspy_usb_req_init(void)
+   vendor_request_handler[AIRSPY_SET_PACKING] = usb_vendor_request_set_packing_command;
+ 
+   vendor_request_handler[AIRSPY_SPIFLASH_ERASE_SECTOR] = usb_vendor_request_erase_sector_spiflash;
++
++  vendor_request_handler[AIRSPY_GET_STATS] = usb_vendor_request_get_stats;
+ }
+ 
+ usb_request_status_t usb_vendor_request(usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
+diff --git a/airspy_m0/usb_endpoint.c b/airspy_m0/usb_endpoint.c
+index f118136..fd268b4 100644
+--- a/airspy_m0/usb_endpoint.c
++++ b/airspy_m0/usb_endpoint.c
+@@ -22,6 +22,9 @@
+ #include "usb_endpoint.h"
+ #include <usb_request.h>
+ #include "usb_device.h"
++#include "airspy_stats.h"
++
++static void usb_bulk_in_transfer_complete(usb_endpoint_t* const endpoint);
+ 
+ usb_endpoint_t usb_endpoint_control_out = {
+   .address = 0x00,
+@@ -49,10 +52,39 @@ usb_endpoint_t usb_endpoint_bulk_in = {
+   .in = &usb_endpoint_bulk_in,
+   .out = 0,
+   .setup_complete = 0,
+-  .transfer_complete = usb_queue_transfer_complete,
++  .transfer_complete = usb_bulk_in_transfer_complete,
+ };
+ static USB_DEFINE_QUEUE(usb_endpoint_bulk_in, 1);
+ 
++/*
++  Same as usb_queue_transfer_complete(), plus the streaming counters: when
++  the (single) bulk IN transfer finishes, check how many blocks the M4 has
++  published since the one that was being sent (see airspy_stats.h).
++*/
++static void usb_bulk_in_transfer_complete(usb_endpoint_t* const endpoint)
++{
++  const int was_busy = usb_bulk_in_busy();
++  uint32_t inflight;
++  uint16_t age;
++
++  usb_queue_transfer_complete(endpoint);
++
++  inflight = AIRSPY_SHARED_M0_INFLIGHT;
++  if(was_busy && !usb_bulk_in_busy() && (inflight & AIRSPY_INFLIGHT_VALID))
++  {
++    AIRSPY_SHARED_M0_INFLIGHT = 0;
++    age = (uint16_t)(AIRSPY_PUBLISH_SEQ(AIRSPY_SHARED_PUBLISH) - (uint16_t)inflight);
++
++    /* Its buffer started being refilled while it was still being sent */
++    if(age >= 1)
++      AIRSPY_SHARED_STATS->late_blocks++;
++
++    /* Its buffer was refilled completely while it was still being sent */
++    if(age >= 2)
++      AIRSPY_SHARED_STATS->overrun_blocks++;
++  }
++}
++
+ usb_endpoint_t usb_endpoint_bulk_out = {
+   .address = 0x02,
+   .device = &usb_device,
+diff --git a/airspy_m0/usb_endpoint.h b/airspy_m0/usb_endpoint.h
+index c7e8d4d..b20e523 100644
+--- a/airspy_m0/usb_endpoint.h
++++ b/airspy_m0/usb_endpoint.h
+@@ -37,4 +37,7 @@ extern USB_DECLARE_QUEUE(usb_endpoint_bulk_in);
+ extern usb_endpoint_t usb_endpoint_bulk_out;
+ extern USB_DECLARE_QUEUE(usb_endpoint_bulk_out);
+ 
++/* Non-zero while a bulk IN transfer is queued or in progress */
++#define usb_bulk_in_busy() (usb_endpoint_bulk_in_queue.active != 0)
++
+ #endif /* end of include guard: __USB_ENDPOINT_H__ */
+diff --git a/airspy_m4/airspy_m4.c b/airspy_m4/airspy_m4.c
+index 389fa05..5804e9a 100644
+--- a/airspy_m4/airspy_m4.c
++++ b/airspy_m4/airspy_m4.c
+@@ -43,6 +43,7 @@
+ #include "m0s_bin.h"
+ 
+ #include "airspy_conf.h"
++#include "airspy_stats.h"
+ 
+ #define DEFAULT_ADCHS_CHAN (0)
+ 
+@@ -79,6 +80,10 @@ volatile uint32_t *usb_bulk_buffer_offset = &cm4_data_share;
+ volatile uint32_t *usb_bulk_buffer_length = ((&cm4_data_share)+1);
+ volatile uint32_t *last_offset_m0 = ((&cm4_data_share)+2);
+ 
++/* Streaming/ADC counters shared with the M0 core (see airspy_stats.h) */
++#define shared_stats AIRSPY_SHARED_STATS
++static uint16_t usb_publish_seq = 0;
++
+ uint8_t* const usb_bulk_buffer = (uint8_t*)USB_BULK_BUFFER_START;
+ 
+ volatile airspy_mcore_t *start_adchs = (airspy_mcore_t *)(&cm0_data_share);
+@@ -180,6 +185,93 @@ static __inline__ void clr_usb_buffer_offset(void)
+   
+   last_offset_m4 = 0;
+   *last_offset_m0 = 0;
++
++  /* Mirror the initial offset in the publish word without counting a block */
++  AIRSPY_SHARED_PUBLISH = AIRSPY_PUBLISH_WORD(usb_publish_seq, usb_bulk_buffer_offset[0]);
++
++  /*
++    Restart the M0 block accounting from here and drop any bulk completion
++    still pending from the previous stream. Safe to write M0 words now: when
++    called from adchs_start() the M0 is blocked waiting for the ack, and at
++    boot it is not running yet.
++  */
++  AIRSPY_SHARED_M0_LAST_SENT = usb_publish_seq;
++  AIRSPY_SHARED_M0_INFLIGHT = 0;
++}
++
++/* Clear all counters (called once at boot, before the M0 core starts) */
++static void stats_clear(void)
++{
++  volatile uint32_t *p = (volatile uint32_t *)shared_stats;
++  uint32_t i;
++
++  for(i = 0; i < (sizeof(airspy_stats_t) / sizeof(uint32_t)); i++)
++  {
++    p[i] = 0;
++  }
++  shared_stats->version = AIRSPY_STATS_VERSION;
++  shared_stats->size = sizeof(airspy_stats_t);
++
++  usb_publish_seq = 0;
++  AIRSPY_SHARED_PUBLISH = 0;
++}
++
++/* Report streaming/packing state and USB block size */
++static void stats_update_mode(void)
++{
++  uint32_t flags = 0;
++
++  if(adchs_started)
++    flags |= AIRSPY_STATS_FLAG_STREAMING;
++  if(use_packing)
++    flags |= AIRSPY_STATS_FLAG_PACKING;
++
++  shared_stats->flags = flags;
++  shared_stats->usb_block_bytes = *usb_bulk_buffer_length;
++}
++
++/*
++  Hand a block to the M0 (USB) core.
++  Same as set_usb_buffer_offset(), plus a publish word carrying a block
++  sequence number so the M0 can count blocks it never sent.
++*/
++static __inline__ void publish_usb_block(uint32_t offset)
++{
++  set_usb_buffer_offset(offset);
++  usb_publish_seq++;
++  AIRSPY_SHARED_PUBLISH = AIRSPY_PUBLISH_WORD(usb_publish_seq, offset);
++  shared_stats->published_blocks++;
++  /* Make sure both stores are visible before the caller signals the M0 */
++  __asm__ volatile("dmb" ::: "memory");
++}
++
++/*
++  Read and clear the sticky ADCHS error/range flags once per DMA block.
++  Each flag covers every sample converted since the previous DMA block, so
++  the counters are "blocks with at least one such event".
++*/
++static __inline__ void adchs_update_stats(void)
++{
++  uint32_t status;
++
++  status = LPC_ADCHS->STATUS0 &
++           (STAT0_FIFO_OVERFLOW | STAT0_DSCR_ERROR | STAT0_ADC_OVF | STAT0_ADC_UNF);
++  if(status == 0)
++    return;
++
++  LPC_ADCHS->CLR_STAT0 = status;
++
++  if(status & STAT0_ADC_OVF)
++    shared_stats->adc_over_range++;
++
++  if(status & STAT0_ADC_UNF)
++    shared_stats->adc_under_range++;
++
++  if(status & STAT0_FIFO_OVERFLOW)
++    shared_stats->adc_fifo_overflow++;
++
++  if(status & STAT0_DSCR_ERROR)
++    shared_stats->adc_dscr_error++;
+ }
+ 
+ static __inline__ uint32_t get_start_stop_adchs(void)
+@@ -251,6 +343,7 @@ void adchs_start(uint8_t chan_num)
+     dst[i] = 0;
+   }
+   clr_usb_buffer_offset();
++  shared_stats->stream_starts++;
+ 
+   ADCHS_init();
+   ADCHS_desc_init(chan_num);
+@@ -324,18 +417,33 @@ void dma_isr(void)
+   } 
+ #endif
+ 
++  /*
++    Channel 0 error interrupts are enabled (C0CONFIG IE bit), so an error has
++    to be cleared here or this IRQ would keep firing. Count it as well.
++  */
++  status = LPC_GPDMA->INTERRSTAT;
++  if( status & INTTC0 )
++  {
++    LPC_GPDMA->INTERRCLR = INTTC0;
++    shared_stats->dma_error++;
++  }
++
+   status = LPC_GPDMA->INTTCSTAT;
+   if( status & INTTC0 )
+   {
+     LPC_GPDMA->INTTCCLEAR |= INTTC0; /* Clear Chan0 */
+ 
++    shared_stats->dma_blocks++;
++    /* Note: with DMA_ISR_DEBUG defined, the block above already cleared STATUS0 */
++    adchs_update_stats();
++
+     if(use_packing)
+     {
+         set_usb_buffer_offset_m4( inc_mask_usb_buffer_offset_m4(get_usb_buffer_offset_m4(), 8192));    
+     }
+     else
+     {
+-        set_usb_buffer_offset( inc_mask_usb_buffer_offset(get_usb_buffer_offset(), USB_DATA_TRANSFER_SIZE_BYTE) );
++        publish_usb_block( inc_mask_usb_buffer_offset(get_usb_buffer_offset(), USB_DATA_TRANSFER_SIZE_BYTE) );
+         signal_sev();
+     }
+   }
+@@ -376,6 +484,7 @@ void m0core_isr(void)
+   if(packing_cmd == SET_PACKING_CMD)
+   {
+     set_packing_state(packing_state);
++    stats_update_mode();
+     ack_packing();
+   }
+ 
+@@ -388,6 +497,7 @@ void m0core_isr(void)
+         adchs_start(DEFAULT_ADCHS_CHAN);
+         adchs_started = 1;
+         adchs_stopped = 0;
++        stats_update_mode();
+       }
+       ack_start_stop_adchs();
+     break;
+@@ -398,6 +508,7 @@ void m0core_isr(void)
+         adchs_stop();
+         adchs_stopped = 1;
+         adchs_started = 0;
++        stats_update_mode();
+       }
+       ack_start_stop_adchs();
+     break;
+@@ -457,6 +568,8 @@ int main(void)
+   nvic_set_priority(NVIC_DMA_IRQ, 255);
+   nvic_set_priority(NVIC_M0CORE_IRQ, 1);
+ 
++  /* Shared RAM is not cleared at power-up: zero the counters before use */
++  stats_clear();
+   clr_usb_buffer_offset();
+ 
+   nvic_enable_irq(NVIC_DMA_IRQ);
+@@ -468,6 +581,7 @@ int main(void)
+   
+   use_packing = 0;
+   *usb_bulk_buffer_length = 0x4000;
++  stats_update_mode();
+ 
+   ack_start_stop_adchs();
+   ack_samplerate();
+@@ -500,7 +614,7 @@ int main(void)
+       if(offset != last_offset_m4)
+       {
+         pack((uint32_t*)&usb_bulk_buffer[offset], (uint32_t*)&usb_bulk_buffer[offset], 0x1000);
+-        set_usb_buffer_offset( inc_mask_usb_buffer_offset(get_usb_buffer_offset(), 0x2000));    
++        publish_usb_block( inc_mask_usb_buffer_offset(get_usb_buffer_offset(), 0x2000) );
+         signal_sev();
+         last_offset_m4 = offset;
+       }
+diff --git a/common/airspy_commands.h b/common/airspy_commands.h
+index 4c25841..699d355 100644
+--- a/common/airspy_commands.h
++++ b/common/airspy_commands.h
+@@ -36,7 +36,7 @@ typedef enum
+ } receiver_mode_t;
+ 
+ // Commands (usb vendor request) shared between Firmware and Host.
+-#define AIRSPY_CMD_MAX (27)
++#define AIRSPY_CMD_MAX (28)
+ typedef enum
+ {
+   AIRSPY_INVALID                    = 0 ,
+@@ -66,7 +66,8 @@ typedef enum
+   AIRSPY_GPIODIR_READ               = 24,
+   AIRSPY_GET_SAMPLERATES            = 25,
+   AIRSPY_SET_PACKING                = 26,
+-  AIRSPY_SPIFLASH_ERASE_SECTOR      = AIRSPY_CMD_MAX
++  AIRSPY_SPIFLASH_ERASE_SECTOR      = 27, /* Keep 27: host tools depend on it */
++  AIRSPY_GET_STATS                  = 28  /* Returns airspy_stats_t (see airspy_stats.h) */
+ } airspy_vendor_request;
+ 
+ typedef enum
+diff --git a/common/airspy_stats.h b/common/airspy_stats.h
+new file mode 100644
+index 0000000..180c466
+--- /dev/null
++++ b/common/airspy_stats.h
+@@ -0,0 +1,123 @@
++/*
++ * Streaming and ADC health counters.
++ *
++ * This file is part of AirSpy.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2, or (at your option)
++ * any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; see the file COPYING.  If not, write to
++ * the Free Software Foundation, Inc., 51 Franklin Street,
++ * Boston, MA 02110-1301, USA.
++ */
++
++#ifndef __AIRSPY_STATS_H__
++#define __AIRSPY_STATS_H__
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C"
++{
++#endif
++
++/*
++ * Everything below lives in the M4->M0 shared RAM page (cm4_data_share,
++ * 1 KiB), after the three words already used there (USB offset, USB length,
++ * M0 last offset). Keeping it there, instead of in M0 variables, matters:
++ * the M0 image (code + data + bss) must fit in 16 KiB of ram_ahb2 and has
++ * very little room left.
++ */
++extern uint32_t cm4_data_share; /* defined in linker script */
++
++#define AIRSPY_PUBLISH_WORD_OFFSET (3)  /* in 32-bit words */
++#define AIRSPY_STATS_WORD_OFFSET   (4)  /* in 32-bit words */
++
++/*
++ * Publish word, written by the M4 each time it hands a sample block to the
++ * M0 (USB) core: bits 31..16 = block sequence number (wraps at 65536),
++ * bits 15..0 = byte offset of the block in the USB bulk buffer.
++ * One 32-bit store/load keeps offset and sequence consistent between cores,
++ * which lets the M0 count blocks it never sent.
++ */
++#define AIRSPY_SHARED_PUBLISH \
++  (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_PUBLISH_WORD_OFFSET)))
++
++#define AIRSPY_PUBLISH_WORD(seq, offset) \
++  ((((uint32_t)(seq)) << 16) | (((uint32_t)(offset)) & 0xFFFFUL))
++#define AIRSPY_PUBLISH_SEQ(word)    ((uint16_t)(((uint32_t)(word)) >> 16))
++#define AIRSPY_PUBLISH_OFFSET(word) (((uint32_t)(word)) & 0xFFFFUL)
++
++/*
++ * Counters, returned as-is by the AIRSPY_GET_STATS vendor request
++ * (device to host, 64 bytes, little-endian).
++ * Each field has a single writer core, noted below. All counters are
++ * free-running and wrap at 2^32: the host works with differences between
++ * two reads. Fields are updated while being read, so one reply can mix
++ * values from slightly different moments.
++ */
++#define AIRSPY_STATS_VERSION (1)
++
++#define AIRSPY_STATS_FLAG_STREAMING (1UL << 0)
++#define AIRSPY_STATS_FLAG_PACKING   (1UL << 1)
++
++typedef struct
++{
++  uint16_t version;           /* M4: AIRSPY_STATS_VERSION */
++  uint16_t size;              /* M4: sizeof(airspy_stats_t) */
++  uint32_t flags;             /* M4: AIRSPY_STATS_FLAG_xxx */
++  uint32_t usb_block_bytes;   /* M4: bytes per USB block (16384 unpacked, 6144 packed) */
++  uint32_t stream_starts;     /* M4: ADC start count */
++  uint32_t dma_blocks;        /* M4: ADC DMA blocks completed */
++  uint32_t published_blocks;  /* M4: blocks handed to the USB core */
++  uint32_t sent_blocks;       /* M0: blocks queued on the bulk IN endpoint */
++  uint32_t skipped_blocks;    /* M0: published blocks that were never sent */
++  uint32_t late_blocks;       /* M0: sent blocks still in flight when the next block was published */
++  uint32_t overrun_blocks;    /* M0: sent blocks still in flight two blocks later (data overwritten) */
++  uint32_t adc_over_range;    /* M4: DMA blocks with >= 1 sample above full scale */
++  uint32_t adc_under_range;   /* M4: DMA blocks with >= 1 sample below zero scale */
++  uint32_t adc_fifo_overflow; /* M4: DMA blocks where the ADC FIFO overflowed */
++  uint32_t adc_dscr_error;    /* M4: DMA blocks with an ADC descriptor error */
++  uint32_t dma_error;         /* M4: GPDMA channel errors */
++  uint32_t reserved;          /* 0, room for a future counter */
++} airspy_stats_t;
++
++#define AIRSPY_SHARED_STATS \
++  ((volatile airspy_stats_t *)((&cm4_data_share) + AIRSPY_STATS_WORD_OFFSET))
++
++/*
++ * M0 bookkeeping, also kept in the shared page to save M0 RAM.
++ * LAST_SENT: sequence number of the last new block queued on bulk IN.
++ * INFLIGHT:  sequence number of the block being sent, with
++ *            AIRSPY_INFLIGHT_VALID set while its completion is pending.
++ * Written by the M0, except at ADC start where the M4 resets them while the
++ * M0 is blocked waiting for the start command to be acknowledged.
++ */
++#define AIRSPY_M0_LAST_SENT_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 16)
++#define AIRSPY_M0_INFLIGHT_WORD_OFFSET  (AIRSPY_STATS_WORD_OFFSET + 17)
++
++#define AIRSPY_SHARED_M0_LAST_SENT \
++  (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_M0_LAST_SENT_WORD_OFFSET)))
++#define AIRSPY_SHARED_M0_INFLIGHT \
++  (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_M0_INFLIGHT_WORD_OFFSET)))
++
++#define AIRSPY_INFLIGHT_VALID (1UL << 16)
++
++/* Compile-time checks: 64-byte reply, and everything fits in the 1 KiB page */
++typedef char airspy_stats_size_check[(sizeof(airspy_stats_t) == 64) ? 1 : -1];
++typedef char airspy_stats_page_check[
++  (((AIRSPY_M0_INFLIGHT_WORD_OFFSET + 1) * 4) <= 1024) ? 1 : -1];
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __AIRSPY_STATS_H__ */
+-- 
+2.43.0
+

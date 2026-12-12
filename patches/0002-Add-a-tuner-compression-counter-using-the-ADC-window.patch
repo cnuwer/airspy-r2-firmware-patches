@@ -1,0 +1,136 @@
+From a28a6ab642148537e574e4a539e5b516259722d0 Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Wed, 9 Dec 2026 21:48:06 -0500
+Subject: [PATCH 2/7] Add a tuner compression counter using the ADC window
+ comparator
+
+On an Airspy R2 the R820T output tops out around -2 dBFS, before the
+ADC reaches its rails, so the ADC over/under-range flags never fire in
+normal use, even at maximum gain on a strong signal (measured with a raw
+capture: peaks pinned at -2.0 dBFS, 3.5 dB crest factor on LTE).
+
+Use the HSADC's hardware window comparator instead:
+- THR_A = mid-scale +/- 1450 codes (-3.0 dBFS).
+- Both descriptors select THR_A (THRESHOLD_SEL = 1).
+- Once per DMA block the M4 reads and clears the channel's STATUS1
+  comparator flags and counts blocks with at least one sample outside
+  the window (adc_hot_blocks).
+
+The counter takes the reserved slot of airspy_stats_t, so the reply stays
+64 bytes and the M0 (USB) code is unchanged. AIRSPY_STATS_VERSION is now
+2. No per-sample CPU cost: the comparison is done by the ADC block.
+---
+ airspy_m4/adchs.c     | 16 ++++++++++++----
+ airspy_m4/airspy_m4.c | 12 ++++++++++++
+ common/airspy_stats.h | 13 +++++++++++--
+ 3 files changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/airspy_m4/adchs.c b/airspy_m4/adchs.c
+index 5670306..1e3ac26 100644
+--- a/airspy_m4/adchs.c
++++ b/airspy_m4/adchs.c
+@@ -24,6 +24,7 @@
+ #include <libopencm3/lpc43xx/creg.h>
+ #include <libopencm3/lpc43xx/rgu.h>
+ #include "adchs.h"
++#include "airspy_stats.h"
+ 
+ #define RESET_CTRL1_ADCHS_SHIFT (28)
+ #define RESET_CTRL1_ADCHS (1 << RESET_CTRL1_ADCHS_SHIFT)
+@@ -186,8 +187,15 @@ void ADCHS_init(void)
+     while( LPC_ADCHS->FIFO_STS ); /* Wait until FIFO empty. */
+   }
+ 
+-  /* Configure Threshold A & B to default value (even if not used) */
+-  LPC_ADCHS->THR_A = 0x00FFF000;
++  /*
++    Threshold A: window comparator for the "hot" counter (airspy_stats.h).
++    THR_LOW_A is bits 11:0, THR_HIGH_A bits 27:16. Every sample is compared
++    in hardware (descriptor THRESHOLD_SEL = THR_A) and the result latched in
++    STATUS1, which the M4 reads once per DMA block.
++    Threshold B: unused, default value.
++  */
++  LPC_ADCHS->THR_A = ((uint32_t)(2048 - AIRSPY_ADC_HOT_DELTA) & 0xFFF) |
++                     (((uint32_t)(2048 + AIRSPY_ADC_HOT_DELTA) & 0xFFF) << 16);
+   LPC_ADCHS->THR_B = 0x00FFF000;
+ 
+   /* Configure Interrupt 0 & 1 Enable register to default value (even if not used) */
+@@ -211,7 +219,7 @@ void ADCHS_desc_init(uint8_t chan_num)
+   (0 << 5)        |
+   (0x2 << 6)      |
+   (1 << 8)        |
+-  (0 << 22)       |
++  (1 << 22)       | /* THRESHOLD_SEL = THR_A (hot counter) */
+   (1 << 24)       |
+   (0x1U << 31);
+ 
+@@ -222,7 +230,7 @@ void ADCHS_desc_init(uint8_t chan_num)
+   (0 << 5)        |
+   (0x1 << 6)      |
+   (0 << 8)        |
+-  (0 << 22)       |
++  (1 << 22)       | /* THRESHOLD_SEL = THR_A (hot counter) */
+   (1 << 24)       |
+   (0x1U << 31);
+ 
+diff --git a/airspy_m4/airspy_m4.c b/airspy_m4/airspy_m4.c
+index 5804e9a..0403338 100644
+--- a/airspy_m4/airspy_m4.c
++++ b/airspy_m4/airspy_m4.c
+@@ -250,10 +250,22 @@ static __inline__ void publish_usb_block(uint32_t offset)
+   Each flag covers every sample converted since the previous DMA block, so
+   the counters are "blocks with at least one such event".
+ */
++/* Window comparator flags (STATUS1) of one input channel: any of them means
++   a sample went outside THR_A (see ADCHS_init) */
++#define STAT1_THCMP_ANY(chan) \
++  ((STAT1_THCMP_BRANGE | STAT1_THCMP_ARANGE | STAT1_THCMP_DCROSS | STAT1_THCMP_UCROSS) << (5 * (chan)))
++
+ static __inline__ void adchs_update_stats(void)
+ {
+   uint32_t status;
+ 
++  status = LPC_ADCHS->STATUS1 & STAT1_THCMP_ANY(DEFAULT_ADCHS_CHAN);
++  if(status != 0)
++  {
++    LPC_ADCHS->CLR_STAT1 = status;
++    shared_stats->adc_hot_blocks++;
++  }
++
+   status = LPC_ADCHS->STATUS0 &
+            (STAT0_FIFO_OVERFLOW | STAT0_DSCR_ERROR | STAT0_ADC_OVF | STAT0_ADC_UNF);
+   if(status == 0)
+diff --git a/common/airspy_stats.h b/common/airspy_stats.h
+index 180c466..b24c6ab 100644
+--- a/common/airspy_stats.h
++++ b/common/airspy_stats.h
+@@ -64,7 +64,16 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+  * two reads. Fields are updated while being read, so one reply can mix
+  * values from slightly different moments.
+  */
+-#define AIRSPY_STATS_VERSION (1)
++#define AIRSPY_STATS_VERSION (2) /* 2: reserved field became adc_hot_blocks */
++
++/*
++ * "Hot" threshold for adc_hot_blocks, in ADC codes from mid-scale (2048).
++ * 1450 / 2048 = -3.0 dBFS. The R820T output tops out around -2 dBFS on an
++ * Airspy R2, before the ADC itself can clip, so samples past this level
++ * mean the tuner is close to or into compression. The ADC's own window
++ * comparator (THR_A) does the check in hardware, at no CPU cost.
++ */
++#define AIRSPY_ADC_HOT_DELTA (1450)
+ 
+ #define AIRSPY_STATS_FLAG_STREAMING (1UL << 0)
+ #define AIRSPY_STATS_FLAG_PACKING   (1UL << 1)
+@@ -87,7 +96,7 @@ typedef struct
+   uint32_t adc_fifo_overflow; /* M4: DMA blocks where the ADC FIFO overflowed */
+   uint32_t adc_dscr_error;    /* M4: DMA blocks with an ADC descriptor error */
+   uint32_t dma_error;         /* M4: GPDMA channel errors */
+-  uint32_t reserved;          /* 0, room for a future counter */
++  uint32_t adc_hot_blocks;    /* M4: DMA blocks with >= 1 sample past +/-AIRSPY_ADC_HOT_DELTA (v2) */
+ } airspy_stats_t;
+ 
+ #define AIRSPY_SHARED_STATS \
+-- 
+2.43.0
+

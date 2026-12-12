@@ -1,0 +1,701 @@
+From f98769cbca751436d8dc38dbd00fa8690e24c1eb Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Thu, 10 Dec 2026 02:03:57 -0500
+Subject: [PATCH 4/7] Add a watchdog that resets the device if either core
+ hangs or crashes
+
+Stock firmware has no watchdog: a crash on either core (the fault
+handlers end in a breakpoint and spin) leaves the Airspy enumerated but
+dead until it is unplugged.
+
+- The M4 runs the chip's windowed watchdog (WWDT, IRC/4 = 3 MHz, 5 s
+  timeout; sys_clock_init() had switched its register clock off). Only
+  the M4 touches it.
+- SysTick (priority 0, every 0.12-0.42 s) feeds it only if both cores
+  made progress since the last feed: the M4 main loop counts passes, and
+  the M0 counts the M4 events it answers (SysTick sends one per tick).
+  Faults, interrupts left off, or an interrupt that never returns, on
+  either core, stop the feeding; so does an M0 that never shows a
+  heartbeat within 10 s of boot. The M0 main loop and USB stack are not
+  watched, on purpose: stuck there looks like a host that stopped
+  reading, and must not reset the device. Long flash erases run in the
+  USB interrupt, which the M0 heartbeat interrupt preempts.
+- Reset history in the last words of the shared page survives the
+  watchdog reset in RAM: watchdog resets and faults since the device last
+  started normally, and how long the previous boot ran. Each core's
+  hard fault handler leaves the faulting PC (bit 0 set on the M0) for
+  the next boot.
+- A watchdog reset is recognised from that RAM, not from the chip: on
+  the LPC43xx both WWDT MOD.WDTOF and RGU RESET_EXT_STAT0 read 0 after
+  a watchdog reset (NXP has confirmed this and suggests a RAM flag). The
+  M4 sets an "armed" word once the resetting watchdog runs and clears it
+  at every boot; a boot that finds the history intact and the word set
+  was reset without losing power while the watchdog could reset. The
+  only other such reset is the host's AIRSPY_INVALID request, which
+  Airspy's tools never send; it would count the same way. WDTOF is still
+  cleared at boot, as a set flag would reset the chip as soon as WDRESET
+  is enabled.
+- Boot-loop guard: after 3 watchdog resets in a row, each within 60 s
+  of boot, the watchdog keeps running but no longer resets the chip
+  until the next normal start, so the device stays reachable for
+  reflashing.
+- Stats version 4 (104 bytes): uptime, watchdog flags, watchdog resets,
+  faults, last fault PC, previous boot's uptime. The M0 bookkeeping
+  words move up again.
+- New vendor request AIRSPY_TEST_CRASH (30) for testing: wValue = 0xC0DE,
+  wIndex = 1 M4 holds the M0 in reset, 2 M4 hangs with interrupts off,
+  3 M4 executes an undefined instruction, 4 M4 spins in an interrupt.
+  The M0 only passes it to the M4.
+
+Tested on an Airspy R2: each of the four test crashes reset the device
+about 5 s after the trigger (5.0-5.2 s for the M4 ones) and it came back
+on USB by itself. Every boot reported the watchdog reset, the running
+count, the previous run's length and the M4 fault address. Three quick
+resets in a row tripped the guard.
+
+M0 cost: about 100 bytes (heartbeat, fault note, request handler).
+---
+ airspy_m0/airspy_m0.c      |   2 +
+ airspy_m0/airspy_usb_req.c |  19 +++
+ airspy_m4/airspy_m4.c      |  15 +++
+ airspy_m4/watchdog.c       | 248 +++++++++++++++++++++++++++++++++++++
+ airspy_m4/watchdog.h       |  46 +++++++
+ airspy_rom_to_ram/Makefile |   2 +-
+ common/airspy_commands.h   |   5 +-
+ common/airspy_stats.h      |  99 +++++++++++++--
+ common/fault_handler.c     |  11 ++
+ 9 files changed, 436 insertions(+), 11 deletions(-)
+ create mode 100644 airspy_m4/watchdog.c
+ create mode 100644 airspy_m4/watchdog.h
+
+diff --git a/airspy_m0/airspy_m0.c b/airspy_m0/airspy_m0.c
+index 89867f8..ad562b5 100644
+--- a/airspy_m0/airspy_m0.c
++++ b/airspy_m0/airspy_m0.c
+@@ -185,6 +185,8 @@ void ADCHS_stop(uint8_t conf_num)
+ void m4core_isr(void)
+ {
+   MASTER_TXEV_QUIT();
++  /* Watchdog heartbeat: the M4 checks that this keeps moving */
++  AIRSPY_SHARED_M0_HEARTBEAT++;
+ }
+ 
+ /*
+diff --git a/airspy_m0/airspy_usb_req.c b/airspy_m0/airspy_usb_req.c
+index 771ae47..83c47c1 100644
+--- a/airspy_m0/airspy_usb_req.c
++++ b/airspy_m0/airspy_usb_req.c
+@@ -33,6 +33,7 @@
+ #include <r820t.h>
+ #include <w25q80bv.h>
+ #include <rom_iap.h>
++#include <signal_mcu.h>
+ 
+ #include "usb.h"
+ #include "usb_device.h"
+@@ -940,6 +941,23 @@ usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
+   return USB_REQUEST_STATUS_OK;
+ }
+ 
++/*
++  AIRSPY_TEST_CRASH: hang or crash a core on purpose to test the watchdog
++  (codes in airspy_stats.h). Passed to the M4, which checks the key in
++  wValue and carries the test out.
++*/
++usb_request_status_t usb_vendor_request_test_crash(
++usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
++{
++  if (stage == USB_TRANSFER_STAGE_SETUP)
++  {
++    AIRSPY_SHARED_TEST = ((uint32_t)endpoint->setup.value << 16) | endpoint->setup.index;
++    signal_sev();
++    usb_transfer_schedule_ack(endpoint->in);
++  }
++  return USB_REQUEST_STATUS_OK;
++}
++
+ /* ID 1 to X corresponds to user endpoint->setup.request */
+ usb_request_handler_fn vendor_request_handler[AIRSPY_CMD_MAX+1];
+ 
+@@ -998,6 +1016,7 @@ void airspy_usb_req_init(void)
+ 
+   vendor_request_handler[AIRSPY_GET_STATS] = usb_vendor_request_get_stats;
+   vendor_request_handler[AIRSPY_SET_ADC_CRS] = usb_vendor_request_set_adc_crs;
++  vendor_request_handler[AIRSPY_TEST_CRASH] = usb_vendor_request_test_crash;
+ }
+ 
+ usb_request_status_t usb_vendor_request(usb_endpoint_t* const endpoint, const usb_transfer_stage_t stage)
+diff --git a/airspy_m4/airspy_m4.c b/airspy_m4/airspy_m4.c
+index 03317d7..c5ed179 100644
+--- a/airspy_m4/airspy_m4.c
++++ b/airspy_m4/airspy_m4.c
+@@ -44,6 +44,7 @@
+ 
+ #include "airspy_conf.h"
+ #include "airspy_stats.h"
++#include "watchdog.h"
+ 
+ #define DEFAULT_ADCHS_CHAN (0)
+ 
+@@ -519,6 +520,15 @@ void m0core_isr(void)
+ 
+   SLAVE_TXEV_QUIT();
+ 
++  /* AIRSPY_TEST_CRASH aimed at this core (see airspy_stats.h) */
++  if(AIRSPY_SHARED_TEST != 0)
++  {
++    uint32_t test = AIRSPY_SHARED_TEST;
++
++    AIRSPY_SHARED_TEST = 0;
++    watchdog_test(test);
++  }
++
+   samplerate_cmd = get_samplerate(&adchs_conf);
+   if(samplerate_cmd == SET_SAMPLERATE_CMD)
+   {
+@@ -625,6 +635,7 @@ int main(void)
+ 
+   /* Shared RAM is not cleared at power-up: zero the counters before use */
+   stats_clear();
++  watchdog_boot();
+   adc_rate_update(&airspy_conf->airspy_m0_m4_conf[AIRSPY_SAMPLERATE_DEFAULT_CONF]);
+   clr_usb_buffer_offset();
+ 
+@@ -658,10 +669,14 @@ int main(void)
+ #endif
+ 
+   usb_bulk_buffer_offset_m4 = &usb_bulk_buffer_offset_uint32_m4;
++
++  /* Both cores are running: arm the watchdog */
++  watchdog_start();
+   
+   while(true)
+   {
+     signal_wfe();
++    watchdog_m4_loops++;
+   
+     if(use_packing)
+     {
+diff --git a/airspy_m4/watchdog.c b/airspy_m4/watchdog.c
+new file mode 100644
+index 0000000..880206f
+--- /dev/null
++++ b/airspy_m4/watchdog.c
+@@ -0,0 +1,248 @@
++/*
++ * Watchdog for the Airspy firmware (M4 side).
++ *
++ * The chip's windowed watchdog (WWDT) resets the whole LPC4370 if it is not
++ * fed for AIRSPY_WDT_TIMEOUT_S. Only the M4 touches it: a SysTick interrupt
++ * feeds it, but only when both cores have shown progress since the previous
++ * feed:
++ *   - the M4 main loop increments watchdog_m4_loops on every pass (SysTick
++ *     itself wakes it from WFE, so it passes at least once per tick);
++ *   - the M0 increments AIRSPY_SHARED_M0_HEARTBEAT in the interrupt that
++ *     answers M4 events, and SysTick sends one such event per tick.
++ * A fault (the fault handler ends in a lockup), interrupts left off, or an
++ * interrupt that never returns, on either core, stops the feeding. So does
++ * an M0 that never shows a heartbeat within AIRSPY_WDT_M0_GRACE_S of boot. The M0
++ * main loop and USB stack are not watched: stuck there looks the same as a
++ * host that stopped reading, which must not reset the device.
++ *
++ * The reset history (airspy_retained_t) survives the watchdog reset in RAM.
++ * It is also how a watchdog reset is recognised: on the LPC43xx neither the
++ * WWDT's WDTOF flag nor the RGU's RESET_EXT_STAT0 record one (both read 0
++ * after it; NXP confirmed this and suggests a flag in RAM). So a boot that
++ * finds the history intact and the "armed" mark set from the previous boot
++ * was reset without losing power while the watchdog could reset: counted as
++ * a watchdog reset. The only other reset without power loss in this
++ * firmware is the host's AIRSPY_INVALID request, which Airspy's tools never
++ * send; it would be counted the same way.
++ * If the watchdog fires again and again soon after boot, resets are left
++ * off for that boot (AIRSPY_WDT_GUARD) so the device stays reachable for
++ * reflashing over USB.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2, or (at your option)
++ * any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#include <stdint.h>
++
++#include <libopencm3/lpc43xx/ccu.h>
++#include <libopencm3/lpc43xx/ipc.h>
++#include <libopencm3/lpc43xx/wwdt.h>
++#include <libopencm3/cm3/systick.h>
++
++#include <signal_mcu.h>
++
++#include "airspy_stats.h"
++#include "watchdog.h"
++
++#define WWDT_MOD_WDEN    (1UL << 0)
++#define WWDT_MOD_WDRESET (1UL << 1)
++#define WWDT_MOD_WDTOF   (1UL << 2)
++
++#define WDT_TIMEOUT_TICKS (AIRSPY_WDT_CLOCK_HZ * AIRSPY_WDT_TIMEOUT_S)
++
++typedef char wdt_timeout_check[(WDT_TIMEOUT_TICKS <= 0x00FFFFFFUL) ? 1 : -1];
++
++volatile uint32_t watchdog_m4_loops = 0;
++
++static uint32_t wdt_reset_enabled;
++static uint32_t seen_m0;
++static uint32_t seen_m4;
++static uint32_t m0_seen;
++static uint32_t wdt_ticks_acc; /* watchdog clock ticks not yet counted as a second */
++
++static void wdt_feed(void)
++{
++  WWDT_FEED = 0xAA;
++  WWDT_FEED = 0x55;
++}
++
++void watchdog_boot(void)
++{
++  volatile airspy_retained_t *r = AIRSPY_RETAINED;
++  volatile airspy_stats_t *s = AIRSPY_SHARED_STATS;
++  uint32_t was_wdt;
++  uint32_t flags = 0;
++  uint32_t prev_uptime = 0;
++
++  /* sys_clock_init() switched the WWDT's register clock off: turn it back on */
++  CCU1_CLK_M4_WWDT_CFG |= 1;
++  while((CCU1_CLK_M4_WWDT_STAT & 1) == 0)
++  {
++  }
++
++  /*
++    Why did we boot? Only the RAM can tell (see the top of this file).
++    WDTOF is cleared anyway, as a set flag would reset the chip as soon as
++    WDRESET is enabled.
++  */
++  was_wdt = (r->magic == AIRSPY_RETAINED_MAGIC) && (r->armed == AIRSPY_RETAINED_ARMED);
++  r->armed = 0;
++  WWDT_MOD = WWDT_MOD & ~WWDT_MOD_WDTOF;
++
++  if(was_wdt)
++  {
++    prev_uptime = r->uptime_s;
++    r->wdt_resets++;
++    if(prev_uptime < AIRSPY_WDT_QUICK_S)
++      r->quick_resets++;
++    else
++      r->quick_resets = 1;
++
++    /* A fault handler left a note before the reset */
++    if(r->fault_note != 0)
++    {
++      r->faults++;
++      r->fault_pc = r->fault_note & ~1UL;
++      r->fault_core = (r->fault_note & 1) ? AIRSPY_WDT_FAULT_M0 : AIRSPY_WDT_FAULT_M4;
++    }
++  }
++  else
++  {
++    /* Normal start: power-up, or a reset while no resetting watchdog ran */
++    r->wdt_resets = 0;
++    r->quick_resets = 0;
++    r->faults = 0;
++    r->fault_core = 0;
++    r->fault_pc = 0;
++    r->magic = AIRSPY_RETAINED_MAGIC;
++  }
++  r->fault_note = 0;
++  r->uptime_s = 0;
++
++  if(was_wdt)
++    flags |= AIRSPY_WDT_LAST_RESET;
++  flags |= r->fault_core & (AIRSPY_WDT_FAULT_M0 | AIRSPY_WDT_FAULT_M4);
++
++  wdt_reset_enabled = (r->quick_resets < AIRSPY_WDT_GUARD_COUNT);
++  flags |= wdt_reset_enabled ? AIRSPY_WDT_ENABLED : AIRSPY_WDT_GUARD;
++
++  s->uptime_s = 0;
++  s->wdt_resets = r->wdt_resets;
++  s->faults = r->faults;
++  s->fault_pc = r->fault_pc;
++  s->prev_uptime_s = prev_uptime;
++  s->wdt_flags = flags;
++}
++
++void watchdog_start(void)
++{
++  seen_m0 = AIRSPY_SHARED_M0_HEARTBEAT;
++  seen_m4 = watchdog_m4_loops;
++  m0_seen = 0;
++  wdt_ticks_acc = 0;
++
++  /*
++    With resets off (guard) the watchdog still runs, unfed only if something
++    hangs, so the uptime keeps counting the same way.
++  */
++  WWDT_TC = WDT_TIMEOUT_TICKS;
++  WWDT_MOD = WWDT_MOD_WDEN | (wdt_reset_enabled ? WWDT_MOD_WDRESET : 0);
++  wdt_feed();
++
++  /* From here a reset without power loss means the watchdog fired */
++  if(wdt_reset_enabled)
++    AIRSPY_RETAINED->armed = AIRSPY_RETAINED_ARMED;
++
++  /*
++    SysTick from the CPU clock, full 24-bit reload: a tick every 0.12 s at
++    140 MHz (0.42 s at the 40 MHz boot clock), far inside the timeout.
++    Its priority stays at the reset value 0, above every other interrupt,
++    so it also runs while another interrupt handler is stuck.
++  */
++  STK_LOAD = 0x00FFFFFF;
++  STK_VAL = 0;
++  STK_CTRL = STK_CTRL_CLKSOURCE | STK_CTRL_TICKINT | STK_CTRL_ENABLE; /* CLKSOURCE = CPU clock */
++}
++
++void sys_tick_handler(void)
++{
++  volatile airspy_retained_t *r = AIRSPY_RETAINED;
++  volatile airspy_stats_t *s = AIRSPY_SHARED_STATS;
++  uint32_t m0 = AIRSPY_SHARED_M0_HEARTBEAT;
++  uint32_t m4 = watchdog_m4_loops;
++  uint32_t tc, tv;
++
++  /* Wake the M0: its M4-event interrupt advances its heartbeat by next tick */
++  signal_sev();
++
++  if(m0 != seen_m0 && !m0_seen)
++  {
++    /* Check the M0 only once it is up (it starts after the M4) */
++    m0_seen = 1;
++    s->wdt_flags |= AIRSPY_WDT_M0_SEEN;
++  }
++
++  if(m4 == seen_m4)
++    return; /* M4 main loop made no progress */
++  if(m0_seen && m0 == seen_m0)
++    return; /* M0 made no progress */
++  if(!m0_seen && r->uptime_s >= AIRSPY_WDT_M0_GRACE_S)
++    return; /* M0 never came up */
++  seen_m0 = m0;
++  seen_m4 = m4;
++
++  /* Time since the last feed, on the watchdog's own clock, then feed */
++  tc = WWDT_TC;
++  tv = WWDT_TV;
++  wdt_feed();
++  if(tv <= tc)
++    wdt_ticks_acc += tc - tv;
++  while(wdt_ticks_acc >= AIRSPY_WDT_CLOCK_HZ)
++  {
++    wdt_ticks_acc -= AIRSPY_WDT_CLOCK_HZ;
++    r->uptime_s++;
++  }
++  s->uptime_s = r->uptime_s;
++}
++
++void watchdog_test(uint32_t test)
++{
++  if((test >> 16) != AIRSPY_TEST_CRASH_KEY)
++    return;
++
++  switch(test & 0xFFFF)
++  {
++    case AIRSPY_TEST_M0_HANG:
++      /* The M0 stops dead, its heartbeat with it */
++      ipc_halt_m0();
++      break;
++
++    case AIRSPY_TEST_M4_HANG:
++      __asm__ volatile("cpsid i");
++      for(;;)
++      {
++        __asm__ volatile("nop");
++      }
++
++    case AIRSPY_TEST_M4_FAULT:
++      __asm__ volatile(".short 0xde00"); /* UDF #0: permanently undefined */
++      break;
++
++    case AIRSPY_TEST_M4_STALL:
++      /* Called from m0core_isr: SysTick still preempts, the main loop starves */
++      for(;;)
++      {
++        __asm__ volatile("nop");
++      }
++
++    default:
++      break;
++  }
++}
+diff --git a/airspy_m4/watchdog.h b/airspy_m4/watchdog.h
+new file mode 100644
+index 0000000..1dad3a7
+--- /dev/null
++++ b/airspy_m4/watchdog.h
+@@ -0,0 +1,46 @@
++/*
++ * Watchdog for the Airspy firmware (M4 side). See airspy_stats.h for the
++ * shared words, flags and test codes.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2, or (at your option)
++ * any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#ifndef __WATCHDOG_H__
++#define __WATCHDOG_H__
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C"
++{
++#endif
++
++/* M4 main loop heartbeat: the main loop increments it on every pass */
++extern volatile uint32_t watchdog_m4_loops;
++
++/*
++  At boot, after stats_clear() and before the M0 starts: work out whether
++  this boot follows a watchdog reset, update the reset history and report
++  it in the stats.
++*/
++void watchdog_boot(void);
++
++/* After the M0 has started: arm the watchdog and start the SysTick checks */
++void watchdog_start(void);
++
++/* AIRSPY_TEST_CRASH codes meant for the M4 (called from m0core_isr) */
++void watchdog_test(uint32_t test);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WATCHDOG_H__ */
+diff --git a/airspy_rom_to_ram/Makefile b/airspy_rom_to_ram/Makefile
+index 1ead9ec..c58c135 100644
+--- a/airspy_rom_to_ram/Makefile
++++ b/airspy_rom_to_ram/Makefile
+@@ -24,7 +24,7 @@ BINARY = airspy_rom_to_ram
+ 
+ SRC_DIR = airspy_m4
+ 
+-SRC = airspy_m4.c adchs.c
++SRC = airspy_m4.c adchs.c watchdog.c
+ 
+ OBJ = m0_bin.o m0s_bin.o
+ 
+diff --git a/common/airspy_commands.h b/common/airspy_commands.h
+index 2f3f3fd..d00eb41 100644
+--- a/common/airspy_commands.h
++++ b/common/airspy_commands.h
+@@ -36,7 +36,7 @@ typedef enum
+ } receiver_mode_t;
+ 
+ // Commands (usb vendor request) shared between Firmware and Host.
+-#define AIRSPY_CMD_MAX (29)
++#define AIRSPY_CMD_MAX (30)
+ typedef enum
+ {
+   AIRSPY_INVALID                    = 0 ,
+@@ -68,7 +68,8 @@ typedef enum
+   AIRSPY_SET_PACKING                = 26,
+   AIRSPY_SPIFLASH_ERASE_SECTOR      = 27, /* Keep 27: host tools depend on it */
+   AIRSPY_GET_STATS                  = 28, /* Returns airspy_stats_t (see airspy_stats.h) */
+-  AIRSPY_SET_ADC_CRS                = 29  /* wIndex = ADC bias current 0..4 or 0xFF auto (see airspy_stats.h) */
++  AIRSPY_SET_ADC_CRS                = 29, /* wIndex = ADC bias current 0..4 or 0xFF auto (see airspy_stats.h) */
++  AIRSPY_TEST_CRASH                 = 30  /* Watchdog test: wValue = key, wIndex = test (see airspy_stats.h) */
+ } airspy_vendor_request;
+ 
+ typedef enum
+diff --git a/common/airspy_stats.h b/common/airspy_stats.h
+index 5e6dfd8..94af122 100644
+--- a/common/airspy_stats.h
++++ b/common/airspy_stats.h
+@@ -58,7 +58,8 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+ 
+ /*
+  * Counters, returned as-is by the AIRSPY_GET_STATS vendor request
+- * (device to host, little-endian; 64 bytes up to version 2, 80 from 3).
++ * (device to host, little-endian; 64 bytes up to version 2, 80 in 3,
++ * 104 from 4).
+  * The reply is cut to the host's wLength, so a host that asks for 64 bytes
+  * still gets the version 2 layout.
+  * Each field has a single writer core, noted below. All counters are
+@@ -66,8 +67,9 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+  * two reads. Fields are updated while being read, so one reply can mix
+  * values from slightly different moments.
+  */
+-#define AIRSPY_STATS_VERSION (3) /* 2: reserved field became adc_hot_blocks
+-                                     3: ADC bias current (CRS) and ADC rate */
++#define AIRSPY_STATS_VERSION (4) /* 2: reserved field became adc_hot_blocks
++                                     3: ADC bias current (CRS) and ADC rate
++                                     4: uptime, watchdog and reset history */
+ 
+ /*
+  * "Hot" threshold for adc_hot_blocks, in ADC codes from mid-scale (2048).
+@@ -95,6 +97,30 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+ #define AIRSPY_ADC_CRS_NONE (0xFF)          /* adc_crs_active: ADC not started since boot */
+ #define AIRSPY_ADC_CRS_FORCED (1UL << 8)    /* adc_crs_active: value came from AIRSPY_SET_ADC_CRS */
+ 
++/*
++ * Watchdog (airspy_m4/watchdog.c). The M4 runs the chip's windowed watchdog
++ * (WWDT, clocked from the 12 MHz IRC / 4) and feeds it from SysTick only
++ * while both cores show signs of life: the M4 main loop, and the M0's
++ * interrupt that answers M4 events. A crash or interrupts-off lockup on
++ * either core stops the feeding and the chip resets after
++ * AIRSPY_WDT_TIMEOUT_S, re-enumerating on USB.
++ * Not covered: the M0 main loop or USB stack stuck with interrupts on,
++ * which looks the same as a host that stopped reading.
++ */
++#define AIRSPY_WDT_CLOCK_HZ   (3000000UL)
++#define AIRSPY_WDT_TIMEOUT_S  (5)
++#define AIRSPY_WDT_QUICK_S    (60) /* a watchdog reset this soon after boot counts as "quick" */
++#define AIRSPY_WDT_GUARD_COUNT (3) /* this many quick resets in a row: keep resets off until replug */
++#define AIRSPY_WDT_M0_GRACE_S (10) /* the M0 must show a heartbeat within this long after boot */
++
++/* wdt_flags */
++#define AIRSPY_WDT_ENABLED    (1UL << 0) /* watchdog will reset the chip */
++#define AIRSPY_WDT_GUARD      (1UL << 1) /* resets left off: too many quick watchdog resets in a row */
++#define AIRSPY_WDT_LAST_RESET (1UL << 2) /* this boot followed a watchdog reset */
++#define AIRSPY_WDT_M0_SEEN    (1UL << 3) /* the M0 heartbeat has been seen (M0 checks active) */
++#define AIRSPY_WDT_FAULT_M0   (1UL << 4) /* last fault was on the M0 (USB) core */
++#define AIRSPY_WDT_FAULT_M4   (1UL << 5) /* last fault was on the M4 core */
++
+ typedef struct
+ {
+   uint16_t version;           /* M4: AIRSPY_STATS_VERSION */
+@@ -119,6 +145,13 @@ typedef struct
+   uint32_t adc_crs_active;    /* M4: bits 7..0 CRS used at the last ADC start (or AIRSPY_ADC_CRS_NONE),
+                                      plus AIRSPY_ADC_CRS_FORCED */
+   uint32_t adc_rate_hz;       /* M4: ADC clock for the selected sample rate */
++  uint32_t uptime_s;          /* M4: seconds since this boot (v4; 0 in v3) */
++  /* Version 4 */
++  uint32_t wdt_flags;         /* M4: AIRSPY_WDT_xxx */
++  uint32_t wdt_resets;        /* M4: watchdog resets since the device last started normally */
++  uint32_t faults;            /* M4: faults caught by either core since then */
++  uint32_t fault_pc;          /* M4: program counter of the last fault (0: none) */
++  uint32_t prev_uptime_s;     /* M4: seconds the previous boot ran before the watchdog reset it */
+   uint32_t reserved;          /* 0 */
+ } airspy_stats_t;
+ 
+@@ -133,8 +166,8 @@ typedef struct
+  * Written by the M0, except at ADC start where the M4 resets them while the
+  * M0 is blocked waiting for the start command to be acknowledged.
+  */
+-#define AIRSPY_M0_LAST_SENT_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 20)
+-#define AIRSPY_M0_INFLIGHT_WORD_OFFSET  (AIRSPY_STATS_WORD_OFFSET + 21)
++#define AIRSPY_M0_LAST_SENT_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 26)
++#define AIRSPY_M0_INFLIGHT_WORD_OFFSET  (AIRSPY_STATS_WORD_OFFSET + 27)
+ 
+ #define AIRSPY_SHARED_M0_LAST_SENT \
+   (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_M0_LAST_SENT_WORD_OFFSET)))
+@@ -143,13 +176,63 @@ typedef struct
+ 
+ #define AIRSPY_INFLIGHT_VALID (1UL << 16)
+ 
+-/* Compile-time checks: 80-byte reply, no overlap, everything fits in the 1 KiB page */
+-typedef char airspy_stats_size_check[(sizeof(airspy_stats_t) == 80) ? 1 : -1];
++/*
++ * M0 heartbeat: incremented by the M0's M4-event interrupt, which the M4
++ * triggers on every SysTick. Written by the M0 only.
++ * Test word: AIRSPY_TEST_CRASH stores (wValue << 16) | wIndex here and the
++ * M4 carries the test out, so the M0 side stays tiny.
++ */
++#define AIRSPY_M0_HEARTBEAT_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 28)
++#define AIRSPY_TEST_WORD_OFFSET         (AIRSPY_STATS_WORD_OFFSET + 29)
++
++#define AIRSPY_SHARED_M0_HEARTBEAT \
++  (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_M0_HEARTBEAT_WORD_OFFSET)))
++#define AIRSPY_SHARED_TEST \
++  (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_TEST_WORD_OFFSET)))
++
++/* AIRSPY_TEST_CRASH: wValue must be the key, wIndex picks the test */
++#define AIRSPY_TEST_CRASH_KEY (0xC0DE)
++#define AIRSPY_TEST_M0_HANG   (1) /* M4 holds the M0 (USB) core in reset: it stops dead */
++#define AIRSPY_TEST_M4_HANG   (2) /* M4: interrupts off, spin */
++#define AIRSPY_TEST_M4_FAULT  (3) /* M4: undefined instruction (fault handler, then lockup) */
++#define AIRSPY_TEST_M4_STALL  (4) /* M4: spin inside an interrupt, main loop starved */
++#define AIRSPY_TEST_MAX       (4)
++
++/*
++ * Reset history, kept across watchdog resets (RAM keeps its contents through
++ * a chip reset) and cleared when the device starts any other way. Placed at
++ * the end of the shared page, away from everything else. Written by the M4,
++ * except fault_note, which either core's fault handler writes.
++ */
++typedef struct
++{
++  uint32_t magic;        /* AIRSPY_RETAINED_MAGIC when the rest is valid */
++  uint32_t wdt_resets;   /* watchdog resets since the last normal start */
++  uint32_t quick_resets; /* watchdog resets in a row that came within AIRSPY_WDT_QUICK_S of boot */
++  uint32_t uptime_s;     /* seconds since this boot, kept current by the M4 */
++  uint32_t faults;       /* faults since the last normal start */
++  uint32_t fault_core;   /* AIRSPY_WDT_FAULT_M0 or AIRSPY_WDT_FAULT_M4 (last fault) */
++  uint32_t fault_pc;     /* program counter of the last fault */
++  uint32_t fault_note;   /* fault handler: faulting PC, bit 0 set on the M0 (a PC is even); 0 = none */
++  uint32_t armed;        /* AIRSPY_RETAINED_ARMED while a resetting watchdog runs (see watchdog.c) */
++} airspy_retained_t;
++
++#define AIRSPY_RETAINED_WORD_OFFSET (240)
++#define AIRSPY_RETAINED_MAGIC (0x5753A11BUL)
++#define AIRSPY_RETAINED_ARMED (0xA4ED5EEDUL)
++#define AIRSPY_RETAINED \
++  ((volatile airspy_retained_t *)((&cm4_data_share) + AIRSPY_RETAINED_WORD_OFFSET))
++
++/* Compile-time checks: 104-byte reply, no overlap, everything fits in the 1 KiB page */
++typedef char airspy_stats_size_check[(sizeof(airspy_stats_t) == 104) ? 1 : -1];
+ typedef char airspy_stats_overlap_check[
+   ((AIRSPY_STATS_WORD_OFFSET * 4 + sizeof(airspy_stats_t)) <=
+    (AIRSPY_M0_LAST_SENT_WORD_OFFSET * 4)) ? 1 : -1];
++typedef char airspy_stats_order_check[
++  ((AIRSPY_M0_INFLIGHT_WORD_OFFSET < AIRSPY_M0_HEARTBEAT_WORD_OFFSET) &&
++   (AIRSPY_TEST_WORD_OFFSET < AIRSPY_RETAINED_WORD_OFFSET)) ? 1 : -1];
+ typedef char airspy_stats_page_check[
+-  (((AIRSPY_M0_INFLIGHT_WORD_OFFSET + 1) * 4) <= 1024) ? 1 : -1];
++  ((AIRSPY_RETAINED_WORD_OFFSET * 4 + sizeof(airspy_retained_t)) <= 1024) ? 1 : -1];
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/common/fault_handler.c b/common/fault_handler.c
+index 25d2a47..dc85a13 100644
+--- a/common/fault_handler.c
++++ b/common/fault_handler.c
+@@ -22,6 +22,7 @@
+ 
+ #include <stdint.h>
+ #include "fault_handler.h"
++#include "airspy_stats.h"
+ 
+ typedef struct
+ {
+@@ -67,6 +68,16 @@ __attribute__((used)) void hard_fault_handler_c(uint32_t* args)
+   /* hard_fault_stack_pt contains registers saved before the hard fault */
+   hard_fault_stack_pt = (hard_fault_stack_t*)args;
+ 
++  /*
++    Leave a note for the next boot: the watchdog resets the chip shortly
++    after this core stops, and RAM keeps this through the reset.
++  */
++#if defined(__ARM_ARCH_6M__)
++  AIRSPY_RETAINED->fault_note = args[6] | 1; /* bit 0: M0 */
++#else
++  AIRSPY_RETAINED->fault_note = args[6];
++#endif
++
+   /*
+   // args[0-7]: r0, r1, r2, r3, r12, lr, pc, psr
+   // Other interesting registers to examine (see SCB data structure):
+-- 
+2.43.0
+

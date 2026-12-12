@@ -1,0 +1,113 @@
+From 3ef801af1cc39b0c12c091cda41a4ea97c41d0dd Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Fri, 11 Dec 2026 19:10:59 -0500
+Subject: [PATCH 7/7] Don't count the ADC's start-up flags as errors
+
+Every ADC start sets the HSADC's DSCR_ERROR flag, which NXP describes as
+a sample converted before the ADC was fully awake, so its result is
+unreliable. Those first samples also land on the rails, so ADC_OVF,
+ADC_UNF and the window comparator (the hot counter) fire as well. On a
+healthy device the counters from the first two patches therefore read 1
+per stream start, which looks like a fault.
+
+Measured on an Airspy R2 with this series: adc_over_range,
+adc_under_range, adc_dscr_error and adc_hot_blocks all equal
+stream_starts (14 each), across many starts and every stall test. A unit
+in service, after 348 million blocks and one start, read 1 for each. In
+logged intervals while streaming, none of them ever moved.
+
+The M4 now clears those four flags in the first DMA block after each
+start without counting them. A FIFO overflow in that block still counts.
+The cost: a real range or descriptor event in the first block after a
+start (about 0.2 ms of samples packed, 0.4 ms unpacked) goes uncounted.
+
+The ADC start sequence is unchanged, so the first samples of a stream
+are still the ADC's start-up output, as with stock firmware.
+
+Measured on the same Airspy R2 with this patch: three stream starts left
+stream_starts at 3 and all four counters at 0 (they read 3 before). The
+20 MSPS packed stall test matches 0006: nothing lost up to 2.5 ms apart
+from one long host pause at 2.0 ms (10 blocks), 87 / 50 at 3.0 ms, and no
+ADC FIFO overflows or slow M4 blocks.
+---
+ airspy_m4/airspy_m4.c | 22 +++++++++++++++++++++-
+ common/airspy_stats.h |  6 +++++-
+ 2 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/airspy_m4/airspy_m4.c b/airspy_m4/airspy_m4.c
+index 8ddf465..2597068 100644
+--- a/airspy_m4/airspy_m4.c
++++ b/airspy_m4/airspy_m4.c
+@@ -336,15 +336,31 @@ static __inline__ void publish_usb_block(void)
+ #define STAT1_THCMP_ANY(chan) \
+   ((STAT1_THCMP_BRANGE | STAT1_THCMP_ARANGE | STAT1_THCMP_DCROSS | STAT1_THCMP_UCROSS) << (5 * (chan)))
+ 
++/*
++  Set by adchs_start(), cleared by the first DMA block after it. Every ADC
++  start sets DSCR_ERROR (a sample converted before the ADC was fully awake,
++  so its result is unreliable), and those first samples land on the rails:
++  ADC_OVF, ADC_UNF and the window comparator fire too. Measured: exactly
++  one of each per stream start, never in between. That block's start-up
++  flags are cleared without counting, so a healthy device reads 0; a FIFO
++  overflow in it still counts. The cost: a real range or descriptor event
++  in the first DMA block after a start (about 0.2 ms) goes uncounted.
++*/
++static volatile int adchs_first_block = 0;
++
+ static __inline__ void adchs_update_stats(void)
+ {
+   uint32_t status;
++  int first = adchs_first_block;
++
++  adchs_first_block = 0;
+ 
+   status = LPC_ADCHS->STATUS1 & STAT1_THCMP_ANY(DEFAULT_ADCHS_CHAN);
+   if(status != 0)
+   {
+     LPC_ADCHS->CLR_STAT1 = status;
+-    shared_stats->adc_hot_blocks++;
++    if(!first)
++      shared_stats->adc_hot_blocks++;
+   }
+ 
+   status = LPC_ADCHS->STATUS0 &
+@@ -354,6 +370,9 @@ static __inline__ void adchs_update_stats(void)
+ 
+   LPC_ADCHS->CLR_STAT0 = status;
+ 
++  if(first)
++    status &= STAT0_FIFO_OVERFLOW; /* start-up flags: see adchs_first_block */
++
+   if(status & STAT0_ADC_OVF)
+     shared_stats->adc_over_range++;
+ 
+@@ -441,6 +460,7 @@ void adchs_start(uint8_t chan_num)
+   ADCHS_init(adc_crs_select());
+   ADCHS_desc_init(chan_num);
+   ADCHS_DMA_init((uint32_t)ADCHS_DATA_BUFFER, use_packing);
++  adchs_first_block = 1;
+ 
+   led_on();
+   LPC_ADCHS->TRIGGER = 1;
+diff --git a/common/airspy_stats.h b/common/airspy_stats.h
+index 3d469b7..7bea347 100644
+--- a/common/airspy_stats.h
++++ b/common/airspy_stats.h
+@@ -192,9 +192,13 @@ typedef struct
+   uint32_t adc_over_range;    /* M4: DMA blocks with >= 1 sample above full scale */
+   uint32_t adc_under_range;   /* M4: DMA blocks with >= 1 sample below zero scale */
+   uint32_t adc_fifo_overflow; /* M4: DMA blocks where the ADC FIFO overflowed */
+-  uint32_t adc_dscr_error;    /* M4: DMA blocks with an ADC descriptor error */
++  uint32_t adc_dscr_error;    /* M4: DMA blocks with an ADC descriptor error (a sample converted
++                                 before the ADC was fully awake) */
+   uint32_t dma_error;         /* M4: GPDMA channel errors */
+   uint32_t adc_hot_blocks;    /* M4: DMA blocks with >= 1 sample past +/-AIRSPY_ADC_HOT_DELTA (v2) */
++  /* adc_over_range, adc_under_range, adc_dscr_error and adc_hot_blocks skip the
++     first DMA block after each ADC start: every start sets all four once (see
++     adchs_first_block in airspy_m4.c). adc_fifo_overflow counts every block. */
+   /* Version 3 */
+   uint32_t adc_crs_request;   /* M0: 0..AIRSPY_ADC_CRS_MAX or AIRSPY_ADC_CRS_AUTO (M4 sets AUTO at boot) */
+   uint32_t adc_crs_active;    /* M4: bits 7..0 CRS used at the last ADC start (or AIRSPY_ADC_CRS_NONE),
+-- 
+2.43.0
+
