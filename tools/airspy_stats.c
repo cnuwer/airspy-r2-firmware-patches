@@ -11,7 +11,10 @@
  *
  * With -j it also writes the counters to a JSON file after every poll, for
  * other programs to show (fa-funnel's Airspy health card reads it); -Q drops
- * the per-interval lines, for running it as a service.
+ * the per-interval lines, for running it as a service. With -j it keeps
+ * running when an Airspy has stock firmware, marks it "custom_firmware":
+ * false in the file, and picks the counters up as soon as the custom
+ * firmware is flashed (and the other way round).
  *
  * Build:  gcc -O2 -Wall -o airspy_stats airspy_stats.c $(pkg-config --cflags --libs libusb-1.0)
  *
@@ -117,6 +120,7 @@ typedef struct
   double prev_time;
   double lost_time;  /* when the device went away */
   int online;        /* answering on USB right now */
+  int stock;         /* answers on USB but has no stats request (stock firmware) */
   int have_interval; /* before..prev is a complete interval, for the JSON file */
   stats_t before;    /* read before prev */
   double before_time;
@@ -521,7 +525,12 @@ static void json_device(FILE *f, const device_t *d, double now)
       fputc('_', f);
     else
       fputc(d->serial[i], f);
-  fprintf(f, "\",\"online\":%s,", d->online ? "true" : "false");
+  if(!d->ok)                             /* stock firmware: nothing to report but that */
+  {
+    fprintf(f, "\",\"online\":%s,\"custom_firmware\":false}", d->online ? "true" : "false");
+    return;
+  }
+  fprintf(f, "\",\"online\":%s,\"custom_firmware\":true,", d->online ? "true" : "false");
   if(d->online)
     fprintf(f, "\"offline_s\":null,");
   else
@@ -601,7 +610,7 @@ static void write_json(const char *path, const device_t *devs, int n_dev, double
           "\"devices\":[", (double)wall.tv_sec + wall.tv_nsec / 1e9, interval);
   for(i = 0; i < n_dev; i++)
   {
-    if(!devs[i].ok)
+    if(!devs[i].ok && !devs[i].stock)
       continue;
     if(!first)
       fputc(',', f);
@@ -628,6 +637,57 @@ static void sleep_seconds(double seconds)
   ts.tv_nsec = (long)((seconds - (double)ts.tv_sec) * 1e9);
   while(nanosleep(&ts, &ts) != 0 && errno == EINTR && !stop_requested)
   {
+  }
+}
+
+/* Start counting on a device: first good read sets the baselines */
+static int stats_usable(const stats_t *s)
+{
+  return !(s->version < 1 || s->version > AIRSPY_STATS_VERSION || s->size < STATS_SIZE ||
+           (s->version >= 3 && !s->has_v3) || (s->version >= 4 && !s->has_v4));
+}
+
+/*
+  With -j, a device without the counters (stock firmware) is checked again on every
+  poll, so flashing the custom firmware is noticed without restarting the service.
+*/
+static void probe_stock(device_t *d, const char *clock)
+{
+  stats_t s;
+  int r;
+
+  if(!d->handle)
+  {
+    d->handle = open_by_serial(d->serial);
+    if(!d->handle)
+    {
+      d->online = 0;
+      return;
+    }
+  }
+  r = read_stats(d->handle, &s);
+  if(r == 0 && stats_usable(&s))
+  {
+    d->ok = 1;
+    d->stock = 0;
+    d->online = 1;
+    d->have_interval = 0;
+    d->first = d->prev = s;
+    d->first_time = d->prev_time = now_seconds();
+    printf("%s %s now answers the counters request (stats version %u)\n", clock, d->serial,
+           s.version);
+    print_health(d, &s);
+  }
+  else if(r == LIBUSB_ERROR_PIPE)
+  {
+    d->stock = 1;
+    d->online = 1;
+  }
+  else if(r == LIBUSB_ERROR_NO_DEVICE || r == LIBUSB_ERROR_IO)
+  {
+    libusb_close(d->handle);
+    d->handle = NULL;
+    d->online = 0;
   }
 }
 
@@ -979,10 +1039,13 @@ int main(int argc, char **argv)
   {
     stats_t s;
 
+    devs[i].online = 1;
     r = read_stats(devs[i].handle, &s);
     if(r == LIBUSB_ERROR_PIPE)
     {
-      fprintf(stderr, "%s: firmware has no stats request (stock firmware?)\n", devs[i].serial);
+      fprintf(stderr, "%s: firmware has no stats request (stock firmware?)%s\n", devs[i].serial,
+              (json_path && !raw) ? "; checking again on every poll" : "");
+      devs[i].stock = 1;
       continue;
     }
     if(r != 0)
@@ -990,8 +1053,7 @@ int main(int argc, char **argv)
       fprintf(stderr, "%s: stats request failed: %s\n", devs[i].serial, libusb_error_name(r));
       continue;
     }
-    if(s.version < 1 || s.version > AIRSPY_STATS_VERSION || s.size < STATS_SIZE ||
-       (s.version >= 3 && !s.has_v3) || (s.version >= 4 && !s.has_v4))
+    if(!stats_usable(&s))
     {
       fprintf(stderr, "%s: unexpected stats version %u size %u (newer firmware than this "
               "tool? rebuild airspy_stats)\n", devs[i].serial, s.version, s.size);
@@ -1025,7 +1087,8 @@ int main(int argc, char **argv)
     n_ok++;
   }
 
-  if(raw || n_ok == 0)
+  /* With -j, keep running for devices with stock firmware: they may be flashed later */
+  if(raw || (n_ok == 0 && !(json_path && n_dev > 0)))
   {
     for(i = 0; i < n_dev; i++)
       libusb_close(devs[i].handle);
@@ -1054,9 +1117,13 @@ int main(int argc, char **argv)
       char clock[16];
       time_t wall = time(NULL);
 
-      if(!devs[i].ok)
-        continue;
       strftime(clock, sizeof(clock), "%H:%M:%S", localtime(&wall));
+      if(!devs[i].ok)
+      {
+        if(json_path && devs[i].stock)
+          probe_stock(&devs[i], clock);
+        continue;
+      }
 
       /* Gone (reset or unplugged): look for it again by serial */
       if(!devs[i].handle)
@@ -1064,7 +1131,21 @@ int main(int argc, char **argv)
         devs[i].handle = open_by_serial(devs[i].serial);
         if(!devs[i].handle)
           continue;
-        if(read_stats(devs[i].handle, &s) != 0)
+        r = read_stats(devs[i].handle, &s);
+        if(r == LIBUSB_ERROR_PIPE && json_path)
+        {
+          /* Back, but without the counters: flashed with stock firmware. Bank the totals. */
+          printf("%s %s back on USB without the counters request (stock firmware?)\n", clock,
+                 devs[i].serial);
+          totals_add(&devs[i].carried, &devs[i].first, &devs[i].prev);
+          devs[i].first = devs[i].prev;
+          devs[i].ok = 0;
+          devs[i].stock = 1;
+          devs[i].online = 1;
+          devs[i].have_interval = 0;
+          continue;
+        }
+        if(r != 0)
         {
           libusb_close(devs[i].handle);
           devs[i].handle = NULL;

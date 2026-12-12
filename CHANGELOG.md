@@ -8,6 +8,9 @@
 - `tools/airspy-stats.service` runs it in the background, keeping
   `/run/airspy-stats/stats.json` for fa-funnel's Airspy health card
   (fa-funnel 1.0.28 and later).
+- With `-j`, airspy_stats keeps running on stock firmware, marks the
+  Airspy `"custom_firmware": false`, and starts counting as soon as the
+  custom firmware is flashed (and stops when it's flashed back).
 
 ## Documentation (2026-12-12)
 

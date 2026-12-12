@@ -155,6 +155,12 @@ totals since airspy_stats started, carried across device resets. Each poll
 is one small USB control request, which the firmware answers in
 microseconds while streaming carries on.
 
+With `-j`, airspy_stats keeps running when an Airspy has stock firmware:
+the file lists it with `"custom_firmware": false`, and fa-funnel shows
+nothing for it. It checks again on every poll, so flashing the custom
+firmware (or going back to stock) shows up within one interval, without
+restarting the service.
+
 ### Known behaviour
 
 A few counts turn up around a stream starting or stopping on a healthy
