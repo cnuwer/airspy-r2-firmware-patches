@@ -1,6 +1,6 @@
 # Changelog
 
-## Patch 0008 (2026-12-12)
+## Patches 0008 and 0009 (2026-12-12)
 
 - The firmware restarts a stalled ADC and DMA in place: about every
   0.12 s while streaming, the main core checks that a new block has
@@ -14,6 +14,14 @@
   xN`), in the health line, the totals, `-r` and the JSON file
   (`stall_restarts`, and `stall_reset` under `watchdog`), and from now on
   reads firmware newer than itself instead of refusing it.
+- Blocks still unsent when a decoder stops the stream are counted in
+  `skipped_at_stop`, not `skipped`, and stops in `stream_stops` (0009,
+  stats version 6). `skipped` now means only real loss, and once a stream
+  has stopped, published = sent + skipped + skipped at stop exactly.
+  Before, each stop also counted one block as sent that never left, and
+  dropped 13 blocks (packed) from the counts.
+- `airspy_stats` shows blocks left at a stop (`at stop N`), in the totals,
+  `-r` and the JSON file (`skipped_at_stop`, `stream_stops`).
 - fa-funnel 1.0.31 adds a Stall restarts column to its Airspy health card.
 
 ## Tools (2026-12-12)

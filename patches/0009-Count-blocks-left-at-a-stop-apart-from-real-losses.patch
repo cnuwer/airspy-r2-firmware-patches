@@ -1,0 +1,150 @@
+From 6626050041906a01e9aac228601ebeee10841abb Mon Sep 17 00:00:00 2001
+From: Chris Nuwer <chris.nuwer@gmail.com>
+Date: Sat, 12 Dec 2026 12:10:15 -0500
+Subject: [PATCH] Count blocks left at a stop apart from real losses
+
+A host stops reading a moment before it sends the stop command. The
+blocks the M4 published in between were counted as skipped, so every
+decoder stop added a few hundred "lost" blocks (about 490 when
+airspy_adsb stopped) to a counter that should mean real loss.
+
+How they were counted: while the host isn't reading, the M0 waits on its
+one bulk transfer in flight. The stop flushes that transfer and stops
+the M4, which clears the streaming flag before it acknowledges, and only
+then does the M0's loop run again and see the whole backlog. It counted
+all but the ring depth as skipped, queued one more block on the endpoint
+the stop had just switched off (counted as sent, never delivered), and
+waited on that transfer until the next start, which dropped the rest of
+the backlog (ring depth - 1 blocks) from the accounting.
+
+Now, when the loop finds the streaming flag clear, it adds the whole
+backlog to skipped_at_stop and marks it accounted, without queuing
+anything. skipped_blocks counts only blocks lost while the host was
+meant to be reading, and once a stream has stopped, every published
+block is sent, skipped or skipped at stop:
+published = sent + skipped + skipped_at_stop. The M4 also counts stops
+of a running stream in stream_stops. Stats version 6, 132 bytes (not a
+multiple of 64, see version 5).
+
+Unchanged: blocks skipped at a start, before the host has its transfers
+queued, still count as skipped.
+
+Measured on an Airspy R2 (spare, macOS host, airspy_rx at 20 MSPS
+packed), built with the documented toolchain: the USB core grows by 16
+bytes, to 12,220 of 12,288. Three 1-second captures left 8, 9 and 9
+blocks at stop, stream_stops counted each, and published matched sent +
+skipped + skipped_at_stop exactly (14,809 blocks). After
+long_stall_test.sh (host pauses of 3 to 45 s, counted as skipped, every
+pause passing) it still matched exactly: 517,235. One of the three
+captures skipped 10 blocks, most likely at its start. The 0008 dma-stop
+test still passed.
+---
+ airspy_m0/airspy_m0.c | 14 +++++++++++++-
+ airspy_m4/airspy_m4.c |  1 +
+ common/airspy_stats.h | 20 ++++++++++++++------
+ 3 files changed, 28 insertions(+), 7 deletions(-)
+
+diff --git a/airspy_m0/airspy_m0.c b/airspy_m0/airspy_m0.c
+index 20c9b15..816d889 100644
+--- a/airspy_m0/airspy_m0.c
++++ b/airspy_m0/airspy_m0.c
+@@ -258,7 +258,19 @@ int main(void)
+     }
+     publish = AIRSPY_SHARED_PUBLISH;
+     backlog = (int32_t)(publish - AIRSPY_SHARED_M0_LAST_SENT);
+-    if(backlog > 0)
++    if(backlog > 0 && !(AIRSPY_SHARED_STATS->flags & AIRSPY_STATS_FLAG_STREAMING))
++    {
++      /*
++        The host stopped streaming: the stop flushed the transfer we were
++        waiting on, and the M4 has stopped (it clears the flag before it
++        acknowledges the stop). Nothing left will be sent. A host stops
++        reading a moment before it sends the stop, so this is not a loss:
++        count it apart, and don't queue a block nobody will collect.
++      */
++      AIRSPY_SHARED_STATS->skipped_at_stop += (uint32_t)backlog;
++      AIRSPY_SHARED_M0_LAST_SENT = publish;
++    }
++    else if(backlog > 0)
+     {
+       uint32_t ring = AIRSPY_SHARED_RING;
+       uint32_t slots = AIRSPY_RING_SLOTS(ring);
+diff --git a/airspy_m4/airspy_m4.c b/airspy_m4/airspy_m4.c
+index 979d4cb..235ab5a 100644
+--- a/airspy_m4/airspy_m4.c
++++ b/airspy_m4/airspy_m4.c
+@@ -753,6 +753,7 @@ void m0core_isr(void)
+         adchs_stop();
+         adchs_stopped = 1;
+         adchs_started = 0;
++        shared_stats->stream_stops++;
+         stats_update_mode();
+       }
+       ack_start_stop_adchs();
+diff --git a/common/airspy_stats.h b/common/airspy_stats.h
+index 09265e6..436bd5a 100644
+--- a/common/airspy_stats.h
++++ b/common/airspy_stats.h
+@@ -103,7 +103,7 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+  * bits 15..0 = distance between blocks in the ring (16 KiB unpacked, 8 KiB
+  * packed), bits 31..16 = number of block slots in the ring.
+  */
+-#define AIRSPY_RING_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 31) /* right after the stats */
++#define AIRSPY_RING_WORD_OFFSET (AIRSPY_STATS_WORD_OFFSET + 33) /* right after the stats */
+ #define AIRSPY_SHARED_RING \
+   (*((volatile uint32_t *)((&cm4_data_share) + AIRSPY_RING_WORD_OFFSET)))
+ #define AIRSPY_RING_WORD(stride, slots) ((((uint32_t)(slots)) << 16) | ((uint32_t)(stride) & 0xFFFFUL))
+@@ -114,7 +114,7 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+ /*
+  * Counters, returned as-is by the AIRSPY_GET_STATS vendor request
+  * (device to host, little-endian; 64 bytes up to version 2, 80 in 3,
+- * 104 in 4, 124 from 5). Fields are only ever added at the end. The size
++ * 104 in 4, 124 in 5, 132 from 6). Fields are only ever added at the end. The size
+  * must not be a multiple of 64 (the control endpoint's packet size): this
+  * USB stack sends no zero-length packet, so a host that asked for more
+  * would wait for the end of the reply until it timed out.
+@@ -125,10 +125,11 @@ extern uint32_t cm4_data_share; /* defined in linker script */
+  * two reads. Fields are updated while being read, so one reply can mix
+  * values from slightly different moments.
+  */
+-#define AIRSPY_STATS_VERSION (5) /* 2: reserved field became adc_hot_blocks
++#define AIRSPY_STATS_VERSION (6) /* 2: reserved field became adc_hot_blocks
+                                      3: ADC bias current (CRS) and ADC rate
+                                      4: uptime, watchdog and reset history
+-                                     5: stalled-stream restarts */
++                                     5: stalled-stream restarts
++                                     6: blocks left unsent at a stop, stream stops */
+ 
+ /*
+  * "Hot" threshold for adc_hot_blocks, in ADC codes from mid-scale (2048).
+@@ -236,6 +237,11 @@ typedef struct
+                                  so moving them would cost M0 code it has no room for. */
+   uint32_t stream_restarts;   /* M4: ADC and DMA restarted in place after a stall (see
+                                  AIRSPY_STALL_RESTARTS_MAX); should stay 0 */
++  /* Version 6 */
++  uint32_t skipped_at_stop;   /* M0: published blocks still unsent when the host stopped
++                                 streaming. Not a loss: a host stops reading a moment before it
++                                 sends the stop. These used to land in skipped_blocks. */
++  uint32_t stream_stops;      /* M4: ADC stop count (stops of a running stream) */
+ } airspy_stats_t;
+ 
+ #define AIRSPY_SHARED_STATS \
+@@ -316,11 +322,13 @@ typedef struct
+   ((volatile airspy_retained_t *)((&cm4_data_share) + AIRSPY_RETAINED_WORD_OFFSET))
+ 
+ /*
+- * Compile-time checks: 124-byte reply (not a multiple of 64), its internal
++ * Compile-time checks: 132-byte reply (not a multiple of 64), its internal
+  * words are the ones the macros above use, no overlap, everything fits in
+  * the 1 KiB page
+  */
+-typedef char airspy_stats_size_check[(sizeof(airspy_stats_t) == 124) ? 1 : -1];
++/* Version and size change together: a new layout needs both bumped */
++typedef char airspy_stats_size_check[(AIRSPY_STATS_VERSION == 6 && sizeof(airspy_stats_t) == 132) ? 1 : -1];
++typedef char airspy_stats_packet_check[(sizeof(airspy_stats_t) % 64) ? 1 : -1];
+ typedef char airspy_stats_internal_check[
+   ((AIRSPY_M0_LAST_SENT_WORD_OFFSET - AIRSPY_STATS_WORD_OFFSET) * 4 == 104 &&
+    AIRSPY_M0_INFLIGHT_WORD_OFFSET == AIRSPY_M0_LAST_SENT_WORD_OFFSET + 1 &&
+-- 
+2.43.0
+

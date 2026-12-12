@@ -14,7 +14,7 @@ If the firmware ever hangs, the receiver stays plugged in but goes silent.
 And it can only hold about half a millisecond of samples if the computer
 is briefly slow to collect them.
 
-These eight patches to Airspy's firmware ([airspyone_firmware], commit
+These nine patches to Airspy's firmware ([airspyone_firmware], commit
 `cf1a374`) add six improvements. Your existing software (airspy_adsb,
 airspy_rx, SDR++, dump1090 and so on) needs no changes: the Airspy looks
 and streams the same. The new features are reached through a few extra USB
@@ -32,7 +32,7 @@ firmware, even from a device that no longer shows up on USB.
 
 | Enhancement | What it does | Why it matters | What you do |
 |---|---|---|---|
-| **Health counters** (patches 0001, 0007) | The Airspy counts every block of samples it makes, and what happened to it: sent, lost, or sent while being overwritten. It also counts ADC and DMA errors. In steady state, a healthy Airspy reads 0 on every error counter (see [Known behaviour](#known-behaviour)). | Lost or corrupted samples inside the receiver used to be invisible. | Run `airspy_stats` next to your decoder. |
+| **Health counters** (patches 0001, 0007, 0009) | The Airspy counts every block of samples it makes, and what happened to it: sent, lost, or sent while being overwritten. Blocks still waiting when a decoder stops are counted apart, not as lost. It also counts ADC and DMA errors. In steady state, a healthy Airspy reads 0 on every error counter (see [Known behaviour](#known-behaviour)). | Lost or corrupted samples inside the receiver used to be invisible. | Run `airspy_stats` next to your decoder. |
 | **Overload gauge, "hot"** (0002) | Counts blocks where the signal came within 3 dB of the tuner's limit. | Too much gain makes the tuner compress strong signals, which hurts reception. The ADC's own clip flags never catch it, because the tuner saturates first. | Watch the `hot` percentage when choosing gain. |
 | **ADC current matched to the sample rate** (0003) | At 24 MSPS the ADC now gets the bias current NXP specifies for that speed. Nothing changes at 20 MSPS or below. | Halves the ADC's step-size error at 24 MSPS. | Nothing; it's automatic. `airspy_stats -c` can override it. |
 | **Watchdog** (0004) | If the firmware ever hangs or crashes, the Airspy resets itself within about 5 s, reconnects, and records why. | A crash used to leave the receiver dead until someone unplugged it. | Nothing. Make sure your decoder restarts after a USB reconnect. `airspy_stats` shows the reset history. |
@@ -44,7 +44,7 @@ in this README, and two in service on Linux ADS-B stations (airspy_adsb,
 packed). The first ran alongside an identical station left on stock
 firmware: it sent 348 million blocks without losing one, and decoded as
 well as before. Both run 0001-0007 at 20 MSPS; one also ran for 10 hours at 24 MSPS.
-0008 was tested on the spare
+0008 and 0009 were tested on the spare
 (see [What was and wasn't verified](#what-was-and-wasnt-verified)). The
 tools run on Linux (including Raspberry Pi) and macOS.
 
@@ -75,7 +75,7 @@ tools run on Linux (including Raspberry Pi) and macOS.
        cc -O2 -Wall -o airspy_stats airspy_stats.c $(pkg-config --cflags --libs libusb-1.0)
        ./airspy_stats -r
 
-   The first line should include `version=5`.
+   The first line should include `version=6`.
 5. **Use it:** start your decoder as usual, then `./airspy_stats -i 60`.
 
 To go back, flash your backup: `airspy_spiflash -w my_backup.bin`
@@ -127,7 +127,8 @@ Then one line per interval, for example over one minute in packed mode:
 | `dma`, `dscr-err` | Hardware errors moving samples; `dscr-err` means a sample was converted before the ADC was fully awake | 0 | Any |
 | `m4-behind`, `m4-slow` | The main core fell behind (shown only when it happens) | absent | Any |
 | `STALLED, restarted` | The stream stopped and the firmware restarted it (patch 0008; shown only when it happens) | absent | Any: samples stopped coming from the ADC for 0.12 s or more |
-| `restarted` | The stream was stopped and started in that interval | | Its counts cover only part of the interval, and can include skipped blocks or a `clip` from the stop and start (see [Known behaviour](#known-behaviour)) |
+| `at stop` | Blocks still unsent when the decoder stopped the stream (patch 0009; shown only when it happens). Not a loss: the decoder had stopped reading | A few with `airspy_rx -n`, hundreds when airspy_adsb stops | |
+| `restarted` | The stream was stopped and started in that interval | | Its counts cover only part of the interval, and can include a few skipped blocks or a `clip` from the start (see [Known behaviour](#known-behaviour)) |
 
 The counters are counts of **blocks**: 8192 samples unpacked, 4096 packed.
 Every ADC start converts a few samples before the ADC has fully woken up;
@@ -157,7 +158,8 @@ started; `interval`, the changes over the last poll; and `polled`, the
 totals since airspy_stats started, carried across device resets. With
 patch 0008, each set of counters has `stall_restarts` (`null` before),
 and the watchdog part says whether the last reset was for a stalled
-stream (`stall_reset`). Each poll
+stream (`stall_reset`). With patch 0009, they also have
+`skipped_at_stop` and `stream_stops`. Each poll
 is one small USB control request, which the firmware answers in
 microseconds while streaming carries on.
 
@@ -172,16 +174,19 @@ restarting the service.
 A few counts turn up around a stream starting or stopping on a healthy
 device. Only counts in steady-state intervals point to a problem.
 
-- **Skipped blocks around a decoder stop or restart.** A decoder stops
-  reading a moment before it tells the Airspy to stop streaming. The blocks
-  made in between go uncollected, and the firmware counts them as skipped:
-  about 490 (a tenth of a second) when airspy_adsb was stopped. `airspy_rx
-  -n` checks for its sample count once a second, so it can leave up to a
-  second's worth.
-- **The first stream after power-up.** Twice, on two stations, it began
-  with 7 skipped, 1 late and 1 overrun block (about 1.6 ms of samples),
-  each time about 35 seconds after the Airspy powered up. Another first
-  start was clean, so it doesn't happen every time; the cause isn't known.
+- **Blocks left at a decoder stop.** A decoder stops reading a moment
+  before it tells the Airspy to stop streaming, so the blocks made in
+  between go uncollected: about 490 (a tenth of a second) when airspy_adsb
+  was stopped. From patch 0009 they're counted as `at stop`, not as
+  skipped, so `skipped` stays at 0 through a stop (section 11). Builds
+  before 0009 counted them as skipped.
+- **Skipped blocks at a start.** Now and then a stream begins with a few
+  skipped blocks, before the decoder is reading. Twice, on two stations,
+  the first stream after power-up began with 7 skipped, 1 late and 1
+  overrun block (about 1.6 ms of samples), each time about 35 seconds after
+  the Airspy powered up; another first start was clean. On the spare, one
+  of three back-to-back 1-second `airspy_rx` captures skipped 10 blocks,
+  most likely at its start. The cause isn't known.
 - **`clip hi 1 lo 1` at a decoder start.** Once in 8 starts on one station
   and once in 4 on another, one block reached both ADC limits as
   airspy_adsb started. The descriptor counter stayed at 0, so these are real
@@ -304,6 +309,7 @@ works, followed by a log of what was verified.
 - `0006-Double-the-send-ring-to-128-KiB-across-both-local-SR.patch`: 128 KiB send ring split across both local SRAM banks, slot table (section 8)
 - `0007-Don-t-count-the-ADC-s-start-up-flags-as-errors.patch`: leaves the ADC's start-up flags out of the error counters (section 9)
 - `0008-Restart-a-stalled-ADC-DMA-stream-in-place.patch`: restarts a stalled ADC and DMA in place, the `stream_restarts` counter, stats version 5, three stall tests (section 10)
+- `0009-Count-blocks-left-at-a-stop-apart-from-real-losses.patch`: blocks still unsent when a stream stops counted in `skipped_at_stop` instead of `skipped`, the `stream_stops` counter, stats version 6 (section 11)
 
 Each patch's commit message explains the change and lists what was
 measured on hardware. To build a subset, pass the patches you want:
@@ -421,8 +427,8 @@ directory, so it doesn't need sudo.)
 
 **If the build (manual or script) stops with "region `ram_ahb2' overflowed" (or "will not fit
 in region")**: the USB core (M0) runs from a fixed 16 KiB RAM area, and
-its code and data must fit in 12,288 bytes of it. With all eight patches it
-uses 12,204 (measured), leaving 84. If a later change doesn't fit, the link
+its code and data must fit in 12,288 bytes of it. With all nine patches it
+uses 12,220 (measured), leaving 68. If a later change doesn't fit, the link
 fails and nothing gets flashed.
 
 ## 3. Flash
@@ -434,11 +440,11 @@ Unplug and replug the Airspy, then check:
     airspy_info
 
 The firmware version comes from `git describe` at build time. A build of
-unpatched `cf1a374` reads `v1.0.0-rc10-6-8-gcf1a374`; a build of all eight
+unpatched `cf1a374` reads `v1.0.0-rc10-6-8-gcf1a374`; a build of all nine
 patches reads
-`v1.0.0-rc10-6-16-g` plus a commit hash that differs from build to build,
+`v1.0.0-rc10-6-17-g` plus a commit hash that differs from build to build,
 followed by the date of the last patch. `./airspy_stats -r` showing
-`version=5` is the surer check.
+`version=6` is the surer check.
 
 ## 4. Read the counters
 
@@ -909,11 +915,42 @@ Stats version 5 replies with 124 bytes: the 104 of version 4, then four
 words of the USB core's own bookkeeping (not counters), then
 `stream_restarts` at byte 120. Those four words already sat right after
 the version 4 fields, and the USB core reaches them with short offsets:
-moving them would have cost USB-core code, which has 84 bytes left. The
+moving them would have cost USB-core code, which had 84 bytes left. The
 size also avoids a multiple of 64 bytes, because the firmware's USB stack
 doesn't end such a reply with a zero-length packet, and a host asking for
 more would wait until it timed out. A host that asks for 104 bytes still
-gets the version 4 layout.
+gets the version 4 layout. Version 6 (patch 0009) adds `skipped_at_stop`
+and `stream_stops` at bytes 124 and 128, for 132 bytes.
+
+## 11. Blocks left at a stop (patch 0009)
+
+A decoder stops reading a moment before it tells the Airspy to stop
+streaming. Until 0009, the blocks made in between were counted as skipped,
+so every decoder stop added to the loss counter: about 490 blocks when
+airspy_adsb stopped. The USB core counted them only after the stop, once
+the main core had stopped. At the same moment it queued one more block on
+the USB endpoint the stop had just switched off (counted as sent, never
+delivered) and dropped the rest of what was waiting (13 blocks packed)
+from the counts.
+
+With 0009, blocks still unsent when the stream stops go into their own
+counter, `skipped_at_stop` (`at stop` in airspy_stats), and the main core
+counts stops in `stream_stops`. So:
+
+- `skipped` counts only blocks lost while the decoder was meant to be
+  reading, and stays at 0 through a stop.
+- Once a stream has stopped, every block adds up exactly: published =
+  sent + skipped + left at stop.
+- Blocks skipped at a start, before the decoder is reading, still count
+  as skipped (see [Known behaviour](#known-behaviour)).
+
+### Test it (spare Airspy)
+
+    for i in 1 2 3; do airspy_rx -r /dev/null -t 5 -a 20000000 -p 1 -n 20000000 >/dev/null 2>&1; ./airspy_stats -r | grep -oE "(stream_starts|stream_stops|skipped_blocks|skipped_at_stop)=[0-9]+" | tr '\n' ' '; echo; done
+    ./airspy_stats -r | tr ' ' '\n' | awk -F= '{v[$1]=$2} END{print "published", v["published_blocks"], "= sent+skipped+at_stop", v["sent_blocks"]+v["skipped_blocks"]+v["skipped_at_stop"]}'
+
+Starts and stops go up by one per capture, `skipped_at_stop` grows by a
+few blocks each time, and the two numbers on the last line are equal.
 
 ## What was and wasn't verified
 
@@ -1110,6 +1147,15 @@ gets the version 4 layout.
   trigger, back on USB 0.3 s later and reported as a reset for a stalled
   stream. `long_stall_test.sh` passed every pause (3 to 45 s) with
   `stream_restarts` still 0.
+- Patch 0009, built with the documented toolchain: the USB core grows by
+  16 bytes, to 12,220 of 12,288. On the spare (20 MSPS packed), three
+  1-second `airspy_rx -n` captures left 8, 9 and 9 blocks at stop,
+  `stream_stops` counted each, and published matched sent + skipped + left
+  at stop exactly (14,809 blocks). After `long_stall_test.sh`, whose 3 to
+  45 s pauses all passed and counted as skipped, it still matched exactly:
+  517,235. One of the three captures skipped 10 blocks, most likely at its
+  start. The 0008 `dma-stop` test still passed on the new layout (restart
+  0.18 s after the trigger).
 
 ### Measuring headroom directly: adc_headroom.py
 
