@@ -42,7 +42,7 @@ Tested on three Airspy R2s: a spare on a macOS host, through every test
 in this README, and two in service on Linux ADS-B stations (airspy_adsb,
 packed). The first ran alongside an identical station left on stock
 firmware: it sent 348 million blocks without losing one, and decoded as
-well as before. Both now run all seven patches, one of them at 24 MSPS
+well as before. Both now run all seven patches at 20 MSPS; one also ran for 10 hours at 24 MSPS
 (see [What was and wasn't verified](#what-was-and-wasnt-verified)). The
 tools run on Linux (including Raspberry Pi) and macOS.
 
