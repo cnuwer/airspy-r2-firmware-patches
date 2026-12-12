@@ -1,0 +1,139 @@
+# Builds the firmware on every push to main and every pull request, with the
+# documented toolchain and the same script as a local build, checks the USB
+# core's size, and attaches the .bin and its checksum to each published
+# release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: Firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check that the toolchain checksum is in the repository
+        run: |
+          if [ ! -s toolchain.sha256 ]; then
+            echo "::error file=toolchain.sha256::toolchain.sha256 is missing, so the compiler could not be checked."
+            exit 1
+          fi
+
+      - name: Restore the cached toolchain
+        uses: actions/cache@v5
+        with:
+          path: cache
+          key: gnu-arm-4.7-2013q3-${{ hashFiles('toolchain.sha256') }}
+
+      # The same script as a local build: Docker, a 32-bit Debian container,
+      # GNU ARM 4.7-2013q3, every patch in patches/. It stops if the
+      # toolchain doesn't match toolchain.sha256 or the USB core is too big.
+      - name: Build with every patch in patches/
+        run: ./build-airspy-fw.sh
+
+      - name: Write the summary
+        run: |
+          {
+            echo "### Airspy R2 firmware"
+            echo
+            echo "- $(grep -m1 '^USB core:' out/build.log)"
+            echo "- airspy_info will show: \`$(grep -m1 '^== Firmware version' out/build.log | sed 's/^.*: //')\`"
+            echo "- SHA-256 of airspy_rom_to_ram.bin: \`$(cut -d' ' -f1 out/airspy_rom_to_ram.bin.sha256)\`"
+            echo
+            echo "<details><summary>Sizes and RAM use by bank</summary>"
+            echo
+            echo '```'
+            grep -A3 '^== Sizes' out/build.log
+            echo
+            if [ -f out/ram_map.txt ]; then cat out/ram_map.txt; fi
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware
+          path: |
+            out/airspy_rom_to_ram.bin
+            out/airspy_rom_to_ram.bin.sha256
+            out/build.log
+            out/ram_map.txt
+          if-no-files-found: error
+          retention-days: 90
+
+  tools:
+    name: Tools (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install libusb
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libusb-1.0-0-dev pkg-config
+          else
+            brew install libusb
+            command -v pkg-config >/dev/null || brew install pkgconf
+          fi
+
+      - name: Build the tools, with warnings as errors
+        working-directory: tools
+        run: |
+          for t in airspy_stats airspy_start airspy_stall; do
+            cc -O2 -Wall -Werror -o "$t" "$t.c" $(pkg-config --cflags --libs libusb-1.0)
+          done
+          cc -O2 -Wall -Werror -o seqsim seqsim.c
+
+      - name: Run the send-ring model
+        working-directory: tools
+        run: ./seqsim
+
+      - name: Check that the scripts parse
+        run: |
+          python3 -m py_compile tools/*.py
+          bash -n build-airspy-fw.sh tools/*.sh
+
+  release:
+    name: Attach to the release
+    if: github.event_name == 'release'
+    needs: [firmware, tools]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: firmware
+          path: out
+
+      - name: Check the checksum and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        working-directory: out
+        run: |
+          sha256sum -c airspy_rom_to_ram.bin.sha256
+          gh release upload "$TAG" airspy_rom_to_ram.bin airspy_rom_to_ram.bin.sha256 \
+            --clobber --repo "$GITHUB_REPOSITORY"

@@ -1,5 +1,19 @@
 # Changelog
 
+## Automatic builds (2026-12-12)
+
+- Every push to `main` and every pull request is built on GitHub with the
+  documented toolchain (`.github/workflows/build.yml`), and the tools are
+  built on Linux and macOS with warnings as errors. Publishing a release
+  attaches `airspy_rom_to_ram.bin` and its `.sha256`, built from the
+  tagged source.
+- `build-airspy-fw.sh` checks the toolchain against `toolchain.sha256`,
+  checks that the USB core fits in its 12,288 bytes, and writes
+  `out/airspy_rom_to_ram.bin.sha256`. It applies the patches with a fixed
+  identity and each patch's own date, so the same patches give the same
+  version string and the same `.bin` wherever they are built. With
+  patches 0001 to 0013, `airspy_info` reads `v1.0.0-rc10-6-21-ge877ebb`.
+
 ## Patches 0008 to 0013 (2026-12-12)
 
 - The firmware restarts a stalled ADC and DMA in place: about every

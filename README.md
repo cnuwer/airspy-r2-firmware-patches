@@ -1,5 +1,7 @@
 # Airspy R2 firmware enhancements
 
+[![Build](https://github.com/cnuwer/airspy-r2-firmware-patches/actions/workflows/build.yml/badge.svg)](https://github.com/cnuwer/airspy-r2-firmware-patches/actions/workflows/build.yml)
+
 The Airspy R2 is a software-defined radio receiver. Inside it, a tuner chip
 picks out a slice of the radio spectrum, a 12-bit analog-to-digital
 converter (ADC) samples it up to 20 or 24 million times a second, and an
@@ -58,7 +60,8 @@ tools run on Linux (including Raspberry Pi) and macOS.
 
 2. **Get the firmware.** Either download `airspy_rom_to_ram.bin` from this
    repository's Releases page (check it with the `.sha256` file next to
-   it), or build it yourself. With Docker installed, from the top of this
+   it; GitHub builds it from the release's source, and a build of your own
+   gives the same checksum), or build it yourself. With Docker installed, from the top of this
    repository run:
 
        ./build-airspy-fw.sh
@@ -344,7 +347,9 @@ before them, so pick a prefix of the series.
 - `ram_map.py`: RAM use by bank for a build (run by `build-airspy-fw.sh`; output in `out/ram_map.txt`, with both cores' ELF and map files in `out/build-info/`)
 
 At the top: `build-airspy-fw.sh` (builds the firmware in Docker, on a Mac
-or x86 Linux), `CHANGELOG.md`, `RELEASE_NOTES.md` and `LICENSE`.
+or x86 Linux), `toolchain.sha256` (the SHA-256 of the GNU ARM toolchain
+the script accepts), `CHANGELOG.md`, `RELEASE_NOTES.md` and `LICENSE`.
+`.github/workflows/build.yml` is the automatic build.
 `docs/` holds the diagrams shown in this README.
 
 ## Diagrams
@@ -403,6 +408,32 @@ https://launchpad.net/gcc-arm-embedded/4.7/4.7-2013-q3-update yourself and
 drop it, still named `.tar.bz2`, into `cache/`. On Apple Silicon, Docker emulates the 32-bit x86 container, so it
 is slower but works the same.
 
+The script checks the toolchain against `toolchain.sha256` and stops if it
+differs. At the end it prints the USB core's size (`USB core: 12120 of
+12288 bytes ...`, and stops if it doesn't fit), the version string
+`airspy_info` will show, and the `.bin`'s SHA-256, also saved as
+`out/airspy_rom_to_ram.bin.sha256`. The build is reproducible: it applies
+the patches the same way every time, so the same patches give the same
+`.bin`, byte for byte, on any machine. Your checksum should match the
+release's.
+
+### Automatic builds on GitHub
+
+Every push to `main` and every pull request runs
+`.github/workflows/build.yml`. It builds the firmware with this same script
+on GitHub's Linux machines, and builds the tools on Linux and macOS with
+warnings treated as errors, running the send-ring model (`seqsim`). A
+change that breaks the build, outgrows the USB core or adds a warning shows
+up as a failed run (and the badge at the top turns red). Each run's
+summary shows the USB core's size, the version string and the `.bin`'s
+SHA-256; the `.bin`, its checksum, the build log and the RAM report are
+kept with the run for 90 days.
+
+Publishing a release builds the tagged source the same way and attaches
+`airspy_rom_to_ram.bin` and `airspy_rom_to_ram.bin.sha256` to it, so create
+releases without attaching the firmware yourself (a file of the same name
+is replaced).
+
 If the Airspy is plugged into another machine, copy `out/airspy_rom_to_ram.bin`
 there, then go to step 3.
 
@@ -445,7 +476,8 @@ directory, so it doesn't need sudo.)
 in region")**: the USB core (M0) runs from a fixed 16 KiB RAM area, and
 its code and data must fit in 12,288 bytes of it. With all thirteen patches
 it uses 12,120 (measured), leaving 168. If a later change doesn't fit, the link
-fails and nothing gets flashed.
+fails and nothing gets flashed. `build-airspy-fw.sh` prints the figure at
+the end of every build.
 
 ## 3. Flash
 
@@ -457,9 +489,11 @@ Unplug and replug the Airspy, then check:
 
 The firmware version comes from `git describe` at build time. A build of
 unpatched `cf1a374` reads `v1.0.0-rc10-6-8-gcf1a374`; a build of all thirteen
-patches reads
-`v1.0.0-rc10-6-21-g` plus a commit hash that differs from build to build,
-followed by the date of the last patch. `./airspy_stats -r` showing
+patches with `build-airspy-fw.sh` reads `v1.0.0-rc10-6-21-ge877ebb 2026-12-12`
+(the date is the last patch's). The hash changes only when the patches do.
+A manual build, or one made with a copy of the script from before
+automatic builds, shows another hash in place of `e877ebb` for the same
+code. `./airspy_stats -r` showing
 `version=9` is the surer check.
 
 ## 4. Read the counters
