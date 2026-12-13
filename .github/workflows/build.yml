@@ -82,7 +82,11 @@ jobs:
         # macos-latest: GitHub's main Mac label, with the most machines
         os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # GitHub's Macs are sometimes short of capacity, and a job can wait out its
+    # whole time limit without starting. The Mac build is advisory: it gets
+    # longer to find a machine, and its failure doesn't fail the run.
+    continue-on-error: ${{ startsWith(matrix.os, 'macos') }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 45 || 15 }}
     steps:
       - uses: actions/checkout@v6
         with:

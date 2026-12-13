@@ -426,8 +426,11 @@ Every push to `main` and every pull request runs
 `.github/workflows/build.yml`. It builds the firmware with this same script
 on GitHub's Linux machines, and builds the tools on Linux and macOS with
 warnings treated as errors, running the send-ring model (`seqsim`). A
-change that breaks the build, outgrows the USB core or adds a warning shows
-up as a failed run (and the badge at the top turns red). Each run's
+change that breaks the build, outgrows the USB core or adds a warning on
+Linux shows up as a failed run (and the badge at the top turns red). The
+macOS build is advisory: GitHub's Macs are sometimes short of capacity, so
+a macOS job that fails or never gets a machine is marked in the run without
+failing it. Each run's
 summary shows the USB core's size, the version string and the `.bin`'s
 SHA-256; the `.bin`, its checksum, the build log and the RAM report are
 kept with the run for 90 days.
