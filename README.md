@@ -46,8 +46,11 @@ Tested on three Airspy R2s: a spare on a macOS host, through every test
 in this README, and two in service on Linux ADS-B stations (airspy_adsb,
 packed). The first ran alongside an identical station left on stock
 firmware: it sent 348 million blocks without losing one, and decoded as
-well as before. Both run 0001-0007 at 20 MSPS; one also ran for 10 hours at 24 MSPS.
-0008 to 0013 were tested on the spare
+well as before. Both ran 0001-0007 at 20 MSPS (one also for 10 hours at
+24 MSPS), and both have run 0001-0013 since December 12: over their first
+17 hours, each sent about 300 million blocks with none lost, late or
+corrupted, no stall restarts and no watchdog resets. 0008 to 0013 were
+also tested on the spare
 (see [What was and wasn't verified](#what-was-and-wasnt-verified)). The
 tools run on Linux (including Raspberry Pi) and macOS.
 
@@ -1340,6 +1343,19 @@ antenna disconnected the two should agree within a few tenths of a dB:
   0008 `dma-stop` test passed, and flashing the same image again through
   the patched firmware's own erase and write requests read back byte for
   byte.
+- **In service, 0001-0013** on both stations (airspy_adsb, 20 MSPS packed,
+  one antenna through a splitter), first 17 hours: 299.8 and 301.0 million
+  blocks sent, 0 lost, late or corrupted, no clips, FIFO or DMA errors, no
+  stall restarts and no watchdog resets (uptime unbroken); 0.0034% and
+  0.0037% of blocks hot. Over 16 full hours, the two stations' positions,
+  verified messages, track minutes and aircraft at FlightAware stayed
+  within 0.7% of each other, as close as over the same hours the day
+  before on 0001-0007. The meter measured every block, about 17.58 million
+  slices an hour. In the quietest hours the median sat 0.6 to 0.9 dB above
+  the floor, as on noise alone; in busy hours aircraft lifted it 2 to 4 dB
+  above. The busiest 1% read 0.76 dB higher on one station than the other
+  in every hour, within 0.1 dB: the gain difference between the two paths
+  after the splitter.
 
 ### Measuring headroom directly: adc_headroom.py
 

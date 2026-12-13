@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.0 (2026-12-13)
+
+Patches 0001 to 0013, with the tool, build and documentation changes in
+the sections below, down to v1.0.0. Released after both stations ran
+0001-0013 for 17 hours with no block lost, late or corrupted, no stall
+restarts and no watchdog resets. The release's firmware is built by
+GitHub from the tagged source and reads `v1.0.0-rc10-6-21-ge877ebb`.
+
 ## Automatic builds (2026-12-12)
 
 - Every push to `main` and every pull request is built on GitHub with the
